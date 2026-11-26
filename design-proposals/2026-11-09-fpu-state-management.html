@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d67a5a1e.js";
+            window.path_to_searchindex_js = "../searchindex-14c0b818.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-4ef43cdc.js"></script>
+        <script src="../toc-b17f11d7.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -179,181 +179,88 @@
 <ul>
 <li>Status: Draft</li>
 <li>Author(s): Plucky923</li>
-<li>Discussion: Local design discussion beginning on 2026-11-09, revised on 2026-11-11; public review link not yet available.</li>
+<li>Discussion: <a href="https://github.com/tatetian/kernelet/pull/7">PR #7</a>.</li>
 <li>Affected chapters: <a href="../accepted-design/tasks-and-virtual-cpus.html">Tasks and virtual CPUs</a>, <a href="../accepted-design/the-kernelet-abi.html">The kernelet ABI</a>, <a href="../accepted-design/into-user-mode-and-back.html">Into user mode and back</a>, <a href="../accepted-design/virtual-interrupts.html">Virtual interrupts</a>, and <a href="../accepted-design/what-it-costs.html">What it costs</a>.</li>
-<li>Implementation or experiments: An <a href="#validation-and-evidence">isolated direct-vOSTD experiment</a> measures the proposed path. Main-prototype integration and complete validation remain pending.</li>
+<li>Implementation or experiments: <a href="#validation-and-evidence">Direct-execution measurements</a> are available. Checked import, main-prototype integration, and complete validation remain pending.</li>
 </ul>
 <h2 id="summary"><a class="header" href="#summary">Summary</a></h2>
-<p><strong>Omit tenant FPU transfers on eligible syscalls; remove staging copies and software image validation from direct transfers.</strong> The syscall must request no FPU-state operation, and kernelet code must preserve FPU state. The ABI defines permitted state; instruction faults trigger cleanup and instance termination. Linux carrier recovery can still require an extra restore. Host containment and performance of the complete protocol remain unvalidated.</p>
+<p>Let vOSTD save and restore tenant FPU state directly, validate imported state, and skip transfers on eligible same-tenant syscalls. Linux retains carrier preservation and fault handling. Experiments cover direct execution; checked import and full protocol validation remain pending.</p>
 <h2 id="problem-and-motivation"><a class="header" href="#problem-and-motivation">Problem and motivation</a></h2>
 <div class="background">
-<p><strong>x86: FPU state.</strong> FPU state includes the contents of floating-point and vector registers, plus control and status fields such as rounding modes. It is separate from the general-purpose register state. On x86, <code>XSAVE</code> saves extended processor state from registers to memory, and <code>XRSTOR</code> restores it from memory to registers. These transfers let threads share the registers without losing their state.</p>
+<p><strong>x86: FPU state.</strong> FPU state includes floating-point and vector registers and their control fields. x87 holds floating-point values; SSE, AVX, and AVX-512 provide overlapping vector registers. MXCSR controls SSE and AVX operations. <code>XSAVE</code> saves extended processor state to memory; <code>XRSTOR</code> restores it. Invalid format or control fields can cause a general-protection exception (<code>#GP</code>) during restoration. See <a href="https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=336">Intel’s restore rules</a>.</p>
 </div>
 
-<p><strong>An ordinary syscall in native Linux or Asterinas need not save or restore FPU state.</strong> The state can remain in the registers if the same task runs throughout the syscall, kernel code does not use the FPU registers, and no explicit FPU-state operation is requested.</p>
-<p><strong>When switching from task A to task B, the kernel saves A’s latest FPU state to memory if needed.</strong> B’s state need not be restored during the switch, but the registers must hold B’s state before B runs in user mode.</p>
-<p><strong>Kernelet adds FPU work through its save/load policy and its use of separate buffers.</strong> Let A and B be tenants on Linux carrier C. Each tenant has a <code>FpuContext</code>; Linux keeps a separate save area for C. The kernelet <a href="../accepted-design/tasks-and-virtual-cpus.html#one-carrier-many-threads">switches between A and B</a> on the same Linux carrier C.</p>
-<p>We distinguish four basic scheduling cases and one combination:</p>
-<ol>
-<li><strong>A syscall without a task switch.</strong> A makes a syscall and resumes on C; neither scheduler switches tasks.</li>
-<li><strong>A tenant switch within C.</strong> The kernelet switches from A to B on the same carrier.</li>
-<li><strong>Linux deschedules C, then resumes A.</strong> Linux runs another task, then resumes C with A still selected.</li>
-<li><strong>Carrier scheduling followed by a tenant switch.</strong> Linux resumes C, then the kernelet switches from A to B before A returns to user mode.</li>
-</ol>
-<h3 id="a-syscall-without-a-task-switch"><a class="header" href="#a-syscall-without-a-task-switch">A syscall without a task switch</a></h3>
-<p>Under the baseline conditions above, A’s FPU state can stay in the registers throughout the syscall. The PoC scheduler example still saves and reloads it through a temporary endovisor buffer, the staging page:</p>
-<pre class="mermaid">flowchart TD
-    entry["A enters the kernel: syscall&lt;br/&gt;FPU state is in CPU registers"]
-    save["fpu_save&lt;br/&gt;Clear the staging page&lt;br/&gt;XSAVE: registers → staging page&lt;br/&gt;Copy: staging page → A.FpuContext"]
-    handle["Handle the syscall&lt;br/&gt;A remains selected"]
-    load["fpu_load&lt;br/&gt;Clear the staging page&lt;br/&gt;Copy: A.FpuContext → staging page&lt;br/&gt;Validate the staging image&lt;br/&gt;XRSTOR: staging page → registers"]
-    resume["A resumes in user mode"]
-    entry --&gt; save --&gt; handle --&gt; load --&gt; resume
-</pre>
-
-<p>Each syscall therefore adds <strong>one register save, one restore, two buffer copies, two page clears, one validation, and two service calls</strong>. The conditional <code>CpuSync</code> handler skips both services: A enters the kernel, the handler processes the syscall, and A resumes with its FPU state still in the registers. Task-local access, callbacks, and state checks remain.</p>
-<h3 id="a-tenant-switch-within-c"><a class="header" href="#a-tenant-switch-within-c">A tenant switch within C</a></h3>
-<p>When A’s latest FPU state is only in the registers, the kernelet must save A before loading B. Here, Linux neither deschedules C nor uses the FPU during the handoff:</p>
-<pre class="mermaid">flowchart TD
-    entry["A enters the kernel&lt;br/&gt;Registers hold A's latest FPU state"]
-    save["fpu_save&lt;br/&gt;Clear the staging page&lt;br/&gt;XSAVE: registers → staging page&lt;br/&gt;Copy: staging page → A.FpuContext"]
-    switch["Kernelet switches from A to B&lt;br/&gt;Linux continues to run carrier C"]
-    load["fpu_load&lt;br/&gt;Clear the staging page&lt;br/&gt;Copy: B.FpuContext → staging page&lt;br/&gt;Validate the staging image&lt;br/&gt;XRSTOR: staging page → registers"]
-    resume["B starts user execution&lt;br/&gt;Registers now hold B's FPU state"]
-    entry --&gt; save --&gt; switch --&gt; load --&gt; resume
-</pre>
-
-<p><strong>Saving A’s registers and restoring B’s registers are necessary</strong>, as in native task switching. The staging protocol adds <strong>two buffer copies, two page clears, one image validation, and two service calls</strong> per A→B switch. The conditional <code>CpuSync</code> policy still needs the save and load services for this switch.</p>
-<h3 id="linux-deschedules-c-while-it-runs-a"><a class="header" href="#linux-deschedules-c-while-it-runs-a">Linux deschedules C while it runs A</a></h3>
-<p>Linux sees C as the running task. When it deschedules C, it saves A’s live FPU state in C’s Linux buffer as needed. If C continues A after resuming, the flow is:</p>
-<pre class="mermaid">flowchart TD
-    out["Linux deschedules C&lt;br/&gt;Save A to C's Linux FPU buffer if needed"]
-    other["Another Linux task runs"]
-    back["C resumes in kernel mode&lt;br/&gt;A remains the selected tenant"]
-    restore["Before returning A to user mode&lt;br/&gt;Linux restores A if its registers are invalid"]
-    resume["A resumes user execution"]
-    out --&gt; other --&gt; back --&gt; restore --&gt; resume
-</pre>
-
-<p>These saves and restores belong to the native baseline. <strong>When A continues without an explicit FPU-state operation, conditional <code>CpuSync</code> adds no tenant save/load calls or staging copies.</strong> Resuming C in kernel mode does not require an immediate restore of A.</p>
-<h3 id="a-carrier-switch-followed-by-a-tenant-switch"><a class="header" href="#a-carrier-switch-followed-by-a-tenant-switch">A carrier switch followed by a tenant switch</a></h3>
-<p>Linux has saved A in C’s buffer and resumed C in kernel mode. Before A returns to user mode, the kernelet switches to B. If <code>A.FpuContext</code> is stale and A’s registers are invalid, <code>fpu_save</code> must first recover A from C’s buffer:</p>
-<pre class="mermaid">flowchart TD
-    out["Linux deschedules C&lt;br/&gt;Save A: registers → C's Linux FPU buffer"]
-    other["Another Linux task runs&lt;br/&gt;It uses the FPU registers"]
-    back["C resumes in kernel mode&lt;br/&gt;The kernelet will run B next&lt;br/&gt;A.FpuContext is still stale"]
-    save["fpu_save(A)&lt;br/&gt;Linux restores A: C's buffer → registers&lt;br/&gt;XSAVE: registers → staging page&lt;br/&gt;Copy: staging page → A.FpuContext"]
-    load["fpu_load(B)&lt;br/&gt;Copy: B.FpuContext → staging page&lt;br/&gt;Validate and restore B to registers"]
-    resume["B resumes user execution"]
-    out --&gt; other --&gt; back --&gt; save --&gt; load --&gt; resume
-</pre>
-
-<p>Linux’s first save of A and the final restore of B are baseline work. The PoC adds <strong>one restore of A and another save of A</strong> because Linux’s saved image does not update <code>A.FpuContext</code>. The internal switch’s two copies, two page clears, one validation, and two service calls also remain. These counts assume no further Linux scheduling or kernel FPU use during the handoff. If A’s registers remain valid, Linux skips the restore of A. The extra recovery’s latency and frequency remain unmeasured.</p>
-<h3 id="why-staging-and-validation-are-used"><a class="header" href="#why-staging-and-validation-are-used">Why staging and validation are used</a></h3>
-<p><strong>Staging keeps the validated state unchanged until restoration.</strong> <code>fpu_load</code> copies the tenant’s image into an endovisor-private page, then validates and restores that copy. A design that retains validation must keep those bytes unchanged until restoration. The proposal instead removes software image validation and requires Host containment for untrusted input.</p>
-<p><strong>Invalid format or control fields can trigger an exception while <code>XRSTOR</code> executes in Linux kernel mode.</strong> The current service checks the layout and permitted components and filters control bits. It does not check floating-point or vector data values. See <a href="https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=336">Intel’s restore rules</a>.</p>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Check</th><th>Example input</th><th>Possible effect</th></tr>
-</thead>
-<tbody>
-<tr><td>State components</td><td>The image declares AVX state that Linux has not enabled.</td><td>A kernel-mode exception during <code>XRSTOR</code>.</td></tr>
-<tr><td>Control fields</td><td>A reserved bit in the vector control field is set to 1.</td><td>A kernel-mode exception when that field is restored.</td></tr>
-</tbody>
-</table>
-</div>
-<h3 id="experimental-results"><a class="header" href="#experimental-results">Experimental results</a></h3>
-<div class="background">
-<p><strong>x86: test states.</strong> x87 holds floating-point values. SSE, AVX, and AVX-512 use overlapping 128-, 256-, and 512-bit vector registers; AVX-512 also adds mask registers. See the <a href="https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf">Intel manual</a>.</p>
-</div>
-
-<p><strong>Same-tenant syscalls, ns/call.</strong> The user program sets FPU registers before timing and checks them afterward. The timed user loop contains only syscalls and loop control, with no FPU arithmetic. We compared Linux <code>getpid</code> with constant-return kernelet handlers: a minimal handler without tenant FPU management, and the same <code>CpuSync</code> handler with conditional or per-call save/load.</p>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Preloaded state</th><th style="text-align: right">Linux</th><th style="text-align: right">Minimal kernelet handler</th><th style="text-align: right">Conditional <code>CpuSync</code></th><th style="text-align: right"><code>CpuSync</code>: save/load every syscall</th></tr>
-</thead>
-<tbody>
-<tr><td>x87 + SSE</td><td style="text-align: right">57.340</td><td style="text-align: right">62.849</td><td style="text-align: right">67.350</td><td style="text-align: right">399.212</td></tr>
-<tr><td>+ AVX</td><td style="text-align: right">57.336</td><td style="text-align: right">63.094</td><td style="text-align: right">66.591</td><td style="text-align: right">404.881</td></tr>
-<tr><td>+ AVX-512</td><td style="text-align: right">57.368</td><td style="text-align: right">62.906</td><td style="text-align: right">67.479</td><td style="text-align: right">411.222</td></tr>
-</tbody>
-</table>
-</div>
-<p>Conditional handling makes no tenant FPU service calls or transfers in the timed loop; its management path adds 3.5–4.6 ns over the minimal handler. Per-call save/load adds <strong>331.9–343.7 ns</strong> over conditional handling. Its two services save and restore registers, copy a 2,688-byte state image twice (<strong>5,376 bytes</strong>), clear 8,192 bytes, and validate one image per syscall.</p>
-<p><strong>Task switching, ns per A→B→A.</strong> We compared two Linux threads, two carriers with one tenant each, and two tenants within one carrier. Each participant changes its FPU registers through user-mode arithmetic before each handoff. Each round trip measures two arithmetic blocks, two syscalls, and two switches. Linux participants alternate with <code>SCHED_FIFO</code> and yield.</p>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>User work</th><th style="text-align: right">Linux threads</th><th style="text-align: right">Two carriers</th><th style="text-align: right">Two tenants in one carrier</th></tr>
-</thead>
-<tbody>
-<tr><td>x87 + SSE</td><td style="text-align: right">796.2</td><td style="text-align: right">810.7</td><td style="text-align: right">1314.7</td></tr>
-<tr><td>x87 + AVX</td><td style="text-align: right">817.6</td><td style="text-align: right">837.1</td><td style="text-align: right">1393.8</td></tr>
-<tr><td>x87 + AVX-512</td><td style="text-align: right">865.6</td><td style="text-align: right">889.0</td><td style="text-align: right">1272.2</td></tr>
-</tbody>
-</table>
-</div>
-<p><strong>Carrier switches:</strong> Linux preserves FPU state; diagnostics record <strong>zero tenant services or staging copies</strong>. The active-FPU gap of 14.5–23.4 ns includes the experimental yield service and syscall handling.</p>
-<p><strong>Tenant switches:</strong> each diagnostic round trip saves and restores both tenants through four services. Staging adds four 2,688-byte copies (<strong>10,752 bytes</strong>), 16,384 cleared bytes, and two validations. The active-FPU gap from Linux is <strong>406.6–576.2 ns</strong>, including scheduling and handoff costs.</p>
+<p><strong>Native Linux baseline.</strong> <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/include/asm/fpu/sched.h">Linux v6.12</a> saves live FPU state when switching a task out and restores it as needed before returning to user mode. A syscall needs neither transfer if no task switch, kernel FPU use, or explicit FPU-state operation occurs.</p>
+<p><strong>Check external FPU state when importing it.</strong> Signal return and <code>ptrace</code> writes can supply user-controlled FPU state. Ordinary syscalls need no FPU content checks. Internally saved or validated state needs no repeated checks while it remains protected from external writes. Invalid MXCSR bits can make <code>XRSTOR</code> raise <code>#GP</code> in kernel mode. Asterinas #3920, item 128, reports this failure: <a href="https://github.com/asterinas/asterinas/issues/3920#issuecomment-5848180215">x86 rt_sigreturn accepts an invalid MXCSR image and can abort the kernel during FPU restore</a>. Even after software validation, <code>XRSTOR</code> can raise <code>#GP</code> if checks miss a condition or a writable alias permits later changes. The kernel therefore needs a recovery path for <code>#GP</code> at FPU restore instructions to prevent a restore fault from aborting the kernel.</p>
+<p><strong>The PoC checks each FPU load in the endovisor, inside the Linux kernel.</strong> The load service copies the tenant image into a staging page, checks its header, applies a fixed MXCSR mask, and restores that copy. The private page prevents changes to the checked bytes before restoration. On a restore fault, the PoC only skips the failed instruction; Linux’s <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/extable.c#L112">FPU restore fixup</a> resets the registers. The PoC neither resets FPU state nor reports failure, so the caller can continue with partially restored state. Each save/load pair adds two service calls, two buffer copies, two page clears, and one image validation.</p>
+<p>Earlier measurements show that per-call FPU saves and loads add about <strong>330–340 ns per syscall</strong> over conditional <code>CpuSync</code>. The internal A→B→A workload costs about <strong>410–580 ns more per round trip</strong> than Linux thread switching. This second gap includes kernelet scheduling and handoff costs as well as FPU handling.</p>
 <h2 id="proposed-change"><a class="header" href="#proposed-change">Proposed change</a></h2>
-<h3 id="design-constraints"><a class="header" href="#design-constraints">Design constraints</a></h3>
-<p><strong>Use the recovery path as the sole fallback for FPU instruction faults.</strong> If <code>XSAVE</code> or <code>XRSTOR</code> faults, the Host recovery path terminates the entire kernelet instance.</p>
-<p><strong>No runtime checks or intermediate copies in normal FPU saves and loads.</strong> <code>XSAVE</code> writes directly to the tenant’s <code>FpuContext</code>, and <code>XRSTOR</code> reads directly from it. Neither uses the endovisor staging page. Do not validate image contents or buffer metadata, sanitize control fields, repair state, or retry failed operations on this path. Initialize storage once.</p>
-<p><strong>Linux retains a separate FPU save area for each carrier.</strong> When Linux schedules the carrier out, it saves the carrier’s live FPU state there as needed. This updates Linux’s save area, not the tenant’s <code>FpuContext</code>.</p>
-<h3 id="recover-faults-and-stop-the-instance"><a class="header" href="#recover-faults-and-stop-the-instance">Recover faults and stop the instance</a></h3>
-<p>Route instruction faults to one common Host recovery and termination path. Reuse Linux’s <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/signal.c#L294">signal-return recovery</a> and <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/core.c#L736"><code>fpu__clear_user_states()</code></a> cleanup logic. Terminate the instance without resuming kernelet execution.</p>
-<div class="background">
-<p><strong>Linux: FPU restore faults.</strong> Linux v6.12 marks kernel FPU restore instructions with <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/xstate.h#L130"><code>EX_TYPE_FPU_RESTORE</code></a>, which selects their exception handler. If invalid reserved bits cause a restore fault, <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/extable.c#L112"><code>ex_handler_fprestore()</code></a> calls <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/core.c#L190"><code>fpu_reset_from_exception_fixup()</code></a> to reset the FPU registers from <code>init_fpstate</code>. The handler resumes execution after the failed instruction; it does not terminate the task.</p>
-</div>
-
-<h3 id="new-execution-paths"><a class="header" href="#new-execution-paths">New execution paths</a></h3>
-<p><strong>A syscall without a task switch.</strong> Neither scheduler switches tasks during A’s syscall. If kernel code does not use the FPU and the syscall requests no FPU-state operation, A’s state stays in the registers. As in native execution, this path needs no FPU save, restore, buffer copy, or service call.</p>
-<p><strong>A to B within carrier C.</strong> Assume C’s FPU state is live, with no pending Linux restoration, and Linux neither preempts C nor borrows its FPU registers. vOSTD saves A directly to <code>A.FpuContext</code> before another tenant uses the registers. It restores B directly from <code>B.FpuContext</code> before B enters user mode:</p>
-<pre><code class="language-text">CPU registers -&gt; A.FpuContext    XSAVE
-B.FpuContext -&gt; CPU registers   XRSTOR
+<h3 id="design-overview"><a class="header" href="#design-overview">Design overview</a></h3>
+<p><strong>Validate imported FPU state in vOSTD.</strong> A checked import interface reads external state into a private <code>FpuContext</code> and validates that allocation. vOSTD controls later writes and uses the same buffer for direct saves and restores. This removes endovisor FPU services, staging copies, and repeated content checks. Linux must restore carrier state before vOSTD resumes after scheduling or kernel FPU borrowing. On an FPU instruction fault, the Host cleans up carrier state and terminates the entire instance.</p>
+<p><strong>vOSTD saves and restores tenant FPU state directly.</strong> It validates imported state and controls later writes, so <code>XSAVE</code> and <code>XRSTOR</code> can use tenant buffers without an endovisor staging page. Let tenants A and B <a href="../accepted-design/tasks-and-virtual-cpus.html#one-carrier-many-threads">share Linux task C, their carrier</a>. Each stays on C and owns a <code>FpuContext</code>; Linux keeps C’s separate save area.</p>
+<h3 id="task-a-makes-a-syscall-and-resumes"><a class="header" href="#task-a-makes-a-syscall-and-resumes">Task A makes a syscall and resumes</a></h3>
+<p>When tenant task A enters a syscall, carrier C still preserves task A’s FPU state, so task A remains the <strong>FPU owner</strong>. If no other tenant runs and no FPU-state operation is requested, resume task A without saving, restoring, or validating a tenant image. Kernelet code must leave FPU registers unchanged.</p>
+<h3 id="vostd-switches-from-task-a-to-task-b-on-carrier-c"><a class="header" href="#vostd-switches-from-task-a-to-task-b-on-carrier-c">vOSTD switches from task A to task B on carrier C</a></h3>
+<p>When task A changes an FPU register, its saved copy in <code>A.FpuContext</code> does not change. With task A as the FPU owner, vOSTD saves its latest state before loading task B’s state:</p>
+<pre><code class="language-text">Save task A: CPU registers -&gt; A.FpuContext    XSAVE
+Load task B: B.FpuContext -&gt; CPU registers    XRSTOR
 </code></pre>
-<p>vOSTD manages tenant ownership, buffer lifetime, and synchronization. This internal switch needs no endovisor FPU service.</p>
+<p>Keep tenant switching disabled through the save, load, and owner update. After task B’s state loads successfully, record task B as the owner and let it continue. With no owner, skip the save but still load task B’s context, using its initialized state on first entry. Both instructions access tenant buffers directly, without an endovisor FPU service or staging copy.</p>
+<h3 id="linux-deschedules-carrier-c-or-uses-the-fpu-for-kernel-work"><a class="header" href="#linux-deschedules-carrier-c-or-uses-the-fpu-for-kernel-work">Linux deschedules carrier C or uses the FPU for kernel work</a></h3>
+<p>Linux saves carrier C’s live FPU registers to C’s Linux save area when needed. If task A is the owner, this preserves task A’s state without updating <code>A.FpuContext</code>.</p>
 <div class="background">
-<p><strong>Linux: deferred FPU restoration.</strong> After a task switch, Linux sets <code>TIF_NEED_FPU_LOAD</code> and normally restores FPU state, if needed, before user return. Resuming vOSTD only resumes kernel code, so it does not trigger this deferred restoration.</p>
+<p><strong>Linux: temporary FPU use.</strong> Linux kernel code can use FPU registers for calculations such as <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/crypto/aesni-intel_glue.c#L146">encryption</a>. If those registers hold task A’s state, Linux <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/core.c#L421">saves it when needed</a> in carrier C’s Linux save area. Kernel code then overwrites the registers for its own work. This can happen without descheduling carrier C.</p>
+<p><strong>Linux: deferred restoration.</strong> After kernel FPU use or scheduling, Linux can continue running kernel code without first restoring task A’s registers. Task A’s state remains in carrier C’s Linux save area. <code>TIF_NEED_FPU_LOAD</code> tells Linux to check and restore the registers as needed before returning to user mode.</p>
 </div>
 
-<p><strong>Carrier preemption during the switch.</strong> Without coordination, the following sequence can occur:</p>
+<p>vOSTD can switch from task A to task B without first returning task A to user mode. It must save task A’s latest FPU state before loading task B. Waiting until Linux returns to user mode would therefore be too late. Direct register access while Linux restoration remains pending can cause two errors:</p>
 <ol>
-<li>Linux preempts C while it runs A and saves A’s FPU state in C’s Linux area.</li>
-<li>Another Linux task uses the FPU registers.</li>
-<li>C resumes in vOSTD, but A’s state remains in C’s Linux area because restoration is deferred until user return.</li>
-<li>vOSTD selects B and executes <code>XSAVE</code> into <code>A.FpuContext</code>, saving the other task’s register contents as A.</li>
-<li>vOSTD loads <code>B.FpuContext</code> into the registers. Linux still records a pending restore for C.</li>
+<li><strong>Wrong contents saved for task A.</strong> The registers may still hold another Linux task’s state or values from kernel FPU use. A direct <code>XSAVE</code> would save those contents into <code>A.FpuContext</code> as task A’s state.</li>
+<li><strong>Task B’s restored state overwritten.</strong> vOSTD loads task B while Linux still has a pending restore for carrier C. Linux can then overwrite task B’s registers with task A’s state from C’s Linux save area.</li>
 </ol>
-<p>A later Linux restore can overwrite B’s registers with A. Reusing C’s save area before recovering A loses A’s latest state.</p>
-<p><strong>Restore C before vOSTD resumes.</strong> Establish carrier FPU ownership once at startup. After Linux scheduling or kernel FPU borrowing, run Linux’s <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/context.h#L54">restore logic</a> before vOSTD resumes. Restore registers when needed, update CPU ownership, and clear <code>TIF_NEED_FPU_LOAD</code>. Ordinary syscall entry and service return need no FPU check or lock. vOSTD can then save and load tenant state directly.</p>
-<p><strong>Alternative: save directly to the tenant context.</strong> Linux could save into the active tenant’s <code>FpuContext</code> when descheduling C. This would avoid restoring A to save it again, but requires adapting Linux’s FPU save and restore paths to tenant context selection and format. The current proposal keeps the carrier save area and changes restoration timing.</p>
-<p><strong>Remaining cost.</strong> Normal tenant switches retain register saves and restores, ownership tracking, and synchronization, with no FPU services, staging copies, clears, or image validation. If A’s latest state is only in C’s save area, resuming C and then switching to B still adds a restore and save of A. Earlier restoration can also add work if C is descheduled again before user return. An isolated implementation is measured below; the main prototype still needs integration and full validation.</p>
+<p>Before carrier C first enters vOSTD, restore its FPU state if needed. Update Linux’s records to show that the CPU’s FPU registers now hold carrier C’s state. After carrier scheduling or Linux kernel FPU use, run Linux’s <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/context.h#L54">restore logic</a> before vOSTD resumes. Restore carrier C’s state when needed, update CPU ownership, and clear the pending-load flag. With this guarantee, ordinary syscall entry and service return need no additional <code>fpregs_lock()</code> section to check <code>TIF_NEED_FPU_LOAD</code>.</p>
+<p>Staging removal leaves carrier recovery unchanged. If task A’s latest state is only in C’s Linux save area, Linux must restore it before vOSTD saves <code>A.FpuContext</code>. This costs one Linux restore in addition to saving task A and loading task B. Earlier restoration can also add work if carrier C is descheduled again before tenant execution or a vOSTD FPU operation. Linux restores C’s registers on resume, then saves them again on the next deschedule. Deferred restoration could leave the state in memory throughout that interval, avoiding both transfers.</p>
+<h3 id="signal-return-or-ptrace-supplies-new-fpu-state"><a class="header" href="#signal-return-or-ptrace-supplies-new-fpu-state">Signal return or ptrace supplies new FPU state</a></h3>
+<p><strong>OSTD and vOSTD need the same checked FPU import interface.</strong> Read external state directly into a private candidate <code>FpuContext</code>. Check its layout, permitted components, reserved fields, and MXCSR bits; reject invalid input before loading or installing it. In vOSTD, exclude tenant switches while checking ownership, loading, and installing the candidate. If the target is the FPU owner, load the candidate before installing it; otherwise, load it when that tenant is next selected. Install the accepted allocation itself, without an endovisor staging copy.</p>
+<p>Initialize context storage once. vOSTD guarantees capacity, alignment, lifetime, and exclusive access during writes. Neither the kernel proper nor tenants may modify accepted state through writable aliases. State produced by initialization, checked import, or successful saves needs no repeated content validation while these guarantees hold.</p>
+<h3 id="an-exception-occurs-in-kernelet-kernel-code"><a class="header" href="#an-exception-occurs-in-kernelet-kernel-code">An exception occurs in kernelet kernel code</a></h3>
+<p>vOSTD currently has no recovery interface for kernel-mode exceptions. <strong>Any CPU exception in kernelet kernel code must terminate the entire instance</strong>, including <code>#GP</code> from <code>XRSTOR</code>. For an FPU instruction fault, the Host must reset carrier user FPU state and repair its ownership records before termination. Adapt Linux’s <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/signal.c#L294">signal-return recovery</a> and <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/core.c#L741">user-state cleanup</a> for this path. Do not resume kernelet execution after the fault. Import validation does not remove this fallback.</p>
+<div class="background">
+<p><strong>Linux: FPU restore faults.</strong> Linux v6.12 registers <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/xstate.h#L130">exception handlers for restore instructions</a>. Its <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/extable.c#L112">restore fixup</a> <a href="https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/fpu/core.c#L190">resets FPU registers</a> and continues after the failed instruction; it does not terminate the task.</p>
+</div>
+
 <h2 id="alternatives-and-tradeoffs"><a class="header" href="#alternatives-and-tradeoffs">Alternatives and tradeoffs</a></h2>
+<p><strong>Let Linux save directly into the active tenant context.</strong> This could avoid restoring A from the carrier’s save area only to save it again into <code>A.FpuContext</code>. Each tenant switch would also need to update Linux’s FPU save target and coordinate its ownership and pending-restore records. Linux scheduling and kernel FPU use must follow that selection. This requires broader changes to Linux’s FPU management than the selected design, which retains the carrier save area and changes restoration timing.</p>
 <h2 id="implementation-and-integration"><a class="header" href="#implementation-and-integration">Implementation and integration</a></h2>
+<p>The kernel proper uses Asterinas’s <code>CpuSync</code> policy to track FPU ownership and calls vOSTD’s <code>FpuContext</code> interface. Linux keeps its per-carrier FPU save area and save logic.</p>
+<ul>
+<li><strong>vOSTD: checked imports and direct register access.</strong> Provide <code>FpuContext::read_from</code> as proposed in <a href="https://github.com/asterinas/asterinas/pull/4210">Asterinas #4210</a>. The kernel proper uses it for signal return and other external FPU-state writes. Keep mutable access to context storage inside vOSTD. Save and restore directly between CPU registers and <code>FpuContext</code>, without endovisor FPU services or repeated image validation.</li>
+<li><strong>Linux: earlier carrier restoration.</strong> For participating carriers, complete pending restoration before first vOSTD entry and before vOSTD resumes after scheduling or kernel FPU use. The existing Linux restore helper loads registers when needed, updates ownership, and clears <code>TIF_NEED_FPU_LOAD</code>. Ordinary syscall entry and service return need no additional FPU check.</li>
+<li><strong>Host: fault cleanup and instance termination.</strong> Connect kernelet kernel exceptions to the existing termination path. For an FPU instruction fault, reset the carrier’s user FPU state and repair ownership records before terminating the entire instance.</li>
+</ul>
 <h2 id="validation-and-evidence"><a class="header" href="#validation-and-evidence">Validation and evidence</a></h2>
-<p><strong>2026-11-12: direct vOSTD without repeated entry checks.</strong> Both comparisons reuse the <a href="#experimental-results">original workloads</a> with unchanged user binaries. The conditional and direct configurations use one Linux image. The direct path prepares FPU ownership once at carrier startup. Patched Linux restores the carrier after scheduling and kernel FPU borrowing. Ordinary syscall entry and service return perform no FPU check or lock.</p>
-<p><strong>Same-tenant syscalls, ns/call.</strong> Set FPU registers before timing, run the original syscall-only loop, then check the registers. Compare Linux, conditional <code>CpuSync</code>, and direct vOSTD.</p>
+<h3 id="same-tenant-syscalls"><a class="header" href="#same-tenant-syscalls">Same-tenant syscalls</a></h3>
+<p>One thread makes N consecutive <code>getpid</code> syscalls. Linux returns the process ID; kernelet returns <code>123</code> and resumes the same tenant. FPU setup and checks are outside timing; no FPU arithmetic occurs between calls. Values are <strong>mean ns/call</strong>.</p>
+<p>All kernelet variants use the <a href="https://github.com/tatetian/kernelet/pull/3">optimized syscall PoC</a>. Original PoC omits <code>CpuSync</code>; the other variants use it.</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Preloaded state</th><th style="text-align: right">Linux</th><th style="text-align: right">Conditional <code>CpuSync</code></th><th style="text-align: right">Direct vOSTD</th></tr>
+<tr><th>Preloaded state</th><th style="text-align: right">Linux reference</th><th style="text-align: right">Original PoC</th><th style="text-align: right">PoC: save/load each syscall</th><th style="text-align: right">PoC with <code>CpuSync</code></th><th style="text-align: right">This design</th></tr>
 </thead>
 <tbody>
-<tr><td>x87 + SSE</td><td style="text-align: right">56.997</td><td style="text-align: right">67.098</td><td style="text-align: right">66.459</td></tr>
-<tr><td>+ AVX</td><td style="text-align: right">57.011</td><td style="text-align: right">68.042</td><td style="text-align: right">66.636</td></tr>
-<tr><td>+ AVX-512</td><td style="text-align: right">56.963</td><td style="text-align: right">67.525</td><td style="text-align: right">66.612</td></tr>
+<tr><td>x87 + SSE</td><td style="text-align: right">56.997</td><td style="text-align: right">62.959</td><td style="text-align: right">399.749</td><td style="text-align: right">67.098</td><td style="text-align: right">66.459</td></tr>
+<tr><td>+ AVX</td><td style="text-align: right">57.011</td><td style="text-align: right">63.079</td><td style="text-align: right">405.611</td><td style="text-align: right">68.042</td><td style="text-align: right">66.636</td></tr>
+<tr><td>+ AVX-512</td><td style="text-align: right">56.963</td><td style="text-align: right">63.298</td><td style="text-align: right">413.857</td><td style="text-align: right">67.525</td><td style="text-align: right">66.612</td></tr>
 </tbody>
 </table>
 </div>
-<p>Linux values come from the preceding syscall campaign, which used a separate Linux build for the same workload. Both kernelet paths skip tenant saves and loads in this loop; <code>CpuSync</code> state tracking remains.</p>
-<p><strong>Two tenants in one carrier, ns per A→B→A.</strong> Repeat the earlier internal-switch workload: two user FPU arithmetic blocks, two syscalls, and two tenant switches. The staged and direct paths use the same user program and <code>CpuSync</code> policy.</p>
+<p>Per-call save/load adds two FPU service calls, one register save and restore, <strong>5,376 copied bytes</strong>, 8,192 cleared bytes, and one image validation. Conditional <code>CpuSync</code> and this design make <strong>zero tenant saves or restores</strong>. Task-local access, callbacks, and state checks remain.</p>
+<h3 id="tenant-switches-within-one-carrier"><a class="header" href="#tenant-switches-within-one-carrier">Tenant switches within one carrier</a></h3>
+<p>A and B perform FPU arithmetic before each syscall. Linux switches two threads with <code>SCHED_FIFO</code> and <code>sched_yield</code>; kernelet switches two tenants on one carrier. Values are <strong>mean ns per A→B→A</strong>, including both tasks’ arithmetic, two syscalls, and two switches. User work, address-space sharing, and guest CPU placement are the same.</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>User work</th><th style="text-align: right">Linux threads</th><th style="text-align: right">Old staged path</th><th style="text-align: right">Direct vOSTD</th><th style="text-align: right">Change from staged</th></tr>
+<tr><th>User work</th><th style="text-align: right">Linux threads</th><th style="text-align: right">PoC with <code>CpuSync</code></th><th style="text-align: right">This design</th><th style="text-align: right">Change from PoC</th></tr>
 </thead>
 <tbody>
 <tr><td>x87 + SSE</td><td style="text-align: right">796.1</td><td style="text-align: right">1339.6</td><td style="text-align: right">848.0</td><td style="text-align: right">−36.7%</td></tr>
@@ -362,12 +269,51 @@ B.FpuContext -&gt; CPU registers   XRSTOR
 </tbody>
 </table>
 </div>
-<p>Direct execution reduces the mean internal round-trip time by <strong>34.3–38.1%</strong>. vOSTD executes <code>XSAVE/XRSTOR</code> without FPU services or repeated entry preparation.</p>
-<p>The campaign used a Xeon Platinum 8259CL, five independent boots per configuration in shuffled order, and ten timed batches per boot. All <strong>90 formal boots, 900 batches, and 42 diagnostic boots</strong> passed. Independent analysis recomputed the results from raw logs and checked the packed binaries. Register checks ran outside timing; separate boots collected FPU diagnostic counts. Module disassembly confirmed that only startup retains the endovisor’s FPU preparation call.</p>
-<p>Conditional same-tenant diagnostics made no tenant FPU transfers. Without injected faults, direct switch diagnostics completed 1,000 round trips with 2,000 saves and 2,000 restores, with zero FPU service calls, staging bytes, clears, or validations. Forced Linux borrowing and descheduling preserved register patterns. Misaligned save and invalid-MXCSR restore faults terminated the instance; a native FPU test then passed in the same guest.</p>
-<p>The host was shared, with variable frequency. All samples and boot ranges are retained, including large variations in the switch tests. Recovery latency was not measured. Full Host containment and process lifecycle correctness remain unvalidated. Reproduce with <code>prototype/bench/fpu-direct/no-entry.py</code>. Results and independent verification are in <code>prototype/bench/results/2026-11-12-fpu-direct-no-entry/</code>; the Linux syscall reference is in <code>prototype/bench/results/2026-11-12-fpu-direct-syscall/</code>.</p>
+<p>This design removes FPU services, staging copies, page clears, and repeated validation, reducing time by <strong>34.3–38.1%</strong>.</p>
+<h3 id="carrier-scheduling"><a class="header" href="#carrier-scheduling">Carrier scheduling</a></h3>
+<p>A and B run on separate carriers. Each performs FPU arithmetic and makes a syscall. The handler uses the test service <code>fpu_bench</code> to call Linux <code>yield()</code> and schedule the other carrier. Each carrier keeps its tenant. Native threads use <code>sched_yield</code>. Values are <strong>mean ns per A→B→A</strong>, including two syscalls and two Linux switches.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>User work</th><th style="text-align: right">Linux threads</th><th style="text-align: right">PoC with <code>CpuSync</code></th><th style="text-align: right">This design</th></tr>
+</thead>
+<tbody>
+<tr><td>x87 + SSE</td><td style="text-align: right">789.5</td><td style="text-align: right">798.9</td><td style="text-align: right">787.8</td></tr>
+<tr><td>x87 + AVX</td><td style="text-align: right">816.7</td><td style="text-align: right">825.7</td><td style="text-align: right">822.0</td></tr>
+<tr><td>x87 + AVX-512</td><td style="text-align: right">864.7</td><td style="text-align: right">865.0</td><td style="text-align: right">867.9</td></tr>
+</tbody>
+</table>
+</div>
+<p>All three paths record <strong>two Linux saves and two restores per round trip</strong>, with <strong>zero tenant FPU services or copies</strong>. Boot ranges overlap; the small timing gaps are inconclusive.</p>
+<h3 id="cost-of-earlier-fpu-restoration"><a class="header" href="#cost-of-earlier-fpu-restoration">Cost of earlier FPU restoration</a></h3>
+<p><strong>This test measures the extra cost when a carrier resumes kernel code, then yields again before running user code.</strong> Linux carrier C1 runs user thread A; carrier C2 runs user thread B. Each carrier keeps the same tenant. The test forces this sequence:</p>
+<ol>
+<li>C1 runs A’s FPU arithmetic. A enters a syscall, and C1 yields the CPU.</li>
+<li>C2 runs B’s FPU arithmetic. B enters a syscall, and C2 yields the CPU.</li>
+<li><strong>C1 resumes the same syscall in Linux, then yields again. No user code or FPU computation runs during this visit.</strong></li>
+<li>C2 runs B’s FPU arithmetic again. B enters another syscall, and C2 yields the CPU.</li>
+<li>C1 finishes A’s original syscall and returns to A in user mode.</li>
+</ol>
+<p>Both policies use the same test service. Values are <strong>mean ns for this full sequence</strong>, including <strong>three syscalls and four Linux switches</strong>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>User work</th><th style="text-align: right">PoC with <code>CpuSync</code></th><th style="text-align: right">This design</th><th style="text-align: right">Increase</th></tr>
+</thead>
+<tbody>
+<tr><td>x87 + SSE</td><td style="text-align: right">1343.0</td><td style="text-align: right">1459.3</td><td style="text-align: right">116.3</td></tr>
+<tr><td>x87 + AVX</td><td style="text-align: right">1365.7</td><td style="text-align: right">1504.3</td><td style="text-align: right">138.6</td></tr>
+<tr><td>x87 + AVX-512</td><td style="text-align: right">1438.6</td><td style="text-align: right">1590.4</td><td style="text-align: right">151.7</td></tr>
+</tbody>
+</table>
+</div>
+<p>With deferred restoration, Linux leaves B’s FPU registers intact during step 3, so B can reuse them in step 4. This design instead restores A in step 3, saves A when C1 yields again, then restores B in step 4.</p>
+<p>Diagnostics confirm <strong>one extra Linux FPU save and two extra restores</strong>: four saves and four restores, compared with three saves and two restores. Neither policy transfers tenant buffers. The <strong>116.3–151.7 ns increase</strong> covers this full sequence and its FPU state tracking, not a single restore instruction.</p>
 <h2 id="open-questions"><a class="header" href="#open-questions">Open questions</a></h2>
 <h2 id="decision-and-follow-up"><a class="header" href="#decision-and-follow-up">Decision and follow-up</a></h2>
+<ul>
+<li>pending review</li>
+</ul>
 
                     </main>
 
