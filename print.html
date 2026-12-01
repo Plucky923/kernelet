@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-14c0b818.js";
+            window.path_to_searchindex_js = "searchindex-e9c14b95.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-b17f11d7.js"></script>
+        <script src="toc-6a98720e.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -4973,899 +4973,190 @@ Load task B: B.FpuContext -&gt; CPU registers    XRSTOR
 <li>pending review</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
-<h1 id="2026-11-13-direct-page-table-updates-in-vostd"><a class="header" href="#2026-11-13-direct-page-table-updates-in-vostd">2026-11-13 Direct page-table updates in vOSTD</a></h1>
+<h1 id="2026-11-28-linux-shared-resource-invariants-and-contract-verification"><a class="header" href="#2026-11-28-linux-shared-resource-invariants-and-contract-verification">2026-11-28 Linux shared-resource invariants and contract verification</a></h1>
 <ul>
 <li>Status: Draft</li>
 <li>Author(s): Plucky923</li>
-<li>Discussion: Revised from the initial <code>2026-11-13</code> batched-services draft; design alternatives appear under <a href="#why-we-split-mm_struct">Why we split <code>mm_struct</code></a> and <a href="#alternatives-and-tradeoffs-2">Alternatives and tradeoffs</a>.</li>
-<li>Affected chapters: <a href="#the-kernelet-abi">The kernelet ABI</a>, <a href="#carrier-hooks-and-patch-overview">Carrier hooks and patch overview</a>, <a href="#into-user-mode-and-back">Into user mode and back</a>, <a href="#stopping-a-kernelet">Stopping a kernelet</a>, <a href="#tenant-memory-on-linuxs-page-tables">Tenant memory on Linux’s page tables</a>, <a href="#what-vostd-adds-on-top">What vOSTD adds on top</a>, and <a href="#what-it-costs">What it costs</a>.</li>
-<li>Implementation or experiments: An early standalone PoC validated the core Direct-mode path and produced the initial measurements in an early Direct-mode benchmark study; integration into <code>prototype/</code> and several hardening items (atomic CAS <code>protect_next</code>, CET <code>_PAGE_SAVED_DIRTY</code>, L1TF PFN inversion, borrowing Linux’s <code>mm-&gt;pgd</code> as L4 root, two-pass <code>unmap</code>, and validated <code>.ex_table</code> direct user copies) remain pending.</li>
+<li>Discussion: Static Linux 6.12 (<code>x86_64</code>) invariant analysis comparing host-managed VMA page-table updates against direct <code>vOSTD</code> page-table writes.</li>
+<li>Affected chapters: <a href="#carrier-hooks-and-patch-overview">Carrier hooks and patch overview</a>, <a href="#carriers">Carriers</a>, <a href="#two-stacks">Two stacks</a>, <a href="#into-user-mode-and-back">Into user mode and back</a>, <a href="#stopping-a-kernelet">Stopping a kernelet</a>, <a href="#tenant-memory-on-linuxs-page-tables">Tenant memory on Linux’s page tables</a>, and <a href="#what-vostd-adds-on-top">What vOSTD adds on top</a> (related proposals: <em>2026-11-13 Direct page-table updates in vOSTD</em> and <em>2026-11-16 Principles of API virtualization</em>).</li>
+<li>Implementation or experiments: Static discovery and source audits on Linux 6.12 (<code>x86_64</code>) are complete for Layer 3 low-half page tables (4-level paging, 4 KiB leaves) and Layer 2 physical frames; runtime verification, cross-LTS checks, and comparative benchmarks have not been performed.</li>
 </ul>
 <h2 id="summary-2"><a class="header" href="#summary-2">Summary</a></h2>
-<p>The accepted design maps tenant memory through a full-range <code>VM_PFNMAP</code> VMA and crosses into Linux for every <code>map</code>, <code>protect</code>, and <code>unmap</code>, pairing OSTD’s fine-grained, non-sleepable page-table API with Linux’s coarse-grained, sleepable VMA helpers. Because Linux only needs <code>mm_struct</code> to multiplex the hardware MMU, this proposal splits <code>mm_struct</code> into a <strong>VMA-free host shell</strong> and <strong>vOSTD-managed user page tables</strong>: Linux keeps <code>mm-&gt;pgd</code>, kernel-half sync (<code>256..511</code>), <code>CR3</code> scheduling, and <code>vm_flush</code> TLB shootdowns, while vOSTD allocates L1–L3 tables from the sandbox grant and edits user slots (<code>0..255</code>) and leaf PTEs directly in memory—deleting <code>VM_PFNMAP</code>, <code>SpaceRec</code> (and the 64-space cap), <code>withheld</code>, and <code>vm_map</code>/<code>vm_protect</code>/<code>vm_unmap</code>/<code>vm_wait</code>/<code>vm_wake</code>.</p>
-<p>Two direct simplifications follow. Switching <code>CR3</code> immediately in non-sleeping <code>vm_activate</code> replaces <code>copy_regions()</code> and vOSTD’s software RCU layer with direct hardware user copies gated by SMAP and load-time validated <code>.ex_table</code> <code>#PF</code> fixups. Removing VMA <code>.fault</code>/<code>.pfn_mkwrite</code> callbacks routes hot user-address <code>#PF</code> directly into vOSTD via <code>on_exception</code> (like <code>on_syscall</code>, with no VMA lookup or <code>TIF_NOTIFY_RESUME</code>), while cold traps defer to <code>on_resume</code> without POSIX signal draining.</p>
+<p>This proposal contrasts <strong>Approach 1</strong> (the accepted design’s host-managed VMA page-table updates) against <strong>Approach 2</strong> (direct page-table writes by trusted <code>vOSTD</code>) by mapping the kernel invariants broken or required when bypassing Linux’s VMA APIs. Within Approach 2, a Linux 6.12 (<code>x86_64</code>) static audit compares two architectural realizations: <strong>Candidate 2A</strong> (an empty Linux VMA tree paired with grant-owned lower page-table pages) and <strong>Candidate 2B</strong> (a single static <code>VM_PFNMAP</code> placeholder VMA with Linux-owned lower tables).</p>
+<p>Static evidence establishes why Candidate 2A satisfies OSTD’s non-sleeping <code>CursorMut</code> contract while Candidate 2B hits five hard Linux conflicts (<strong>B1–B5</strong>), and surfaces two concrete defects that must be resolved before adoption: a multi-NUMA <code>NULL</code> dereference in Linux’s <code>migrate_to_node()</code> on empty VMA trees and a high-order non-compound <code>GFP_KERNEL_ACCOUNT</code> <code>memcg</code> quota leak in the prototype grant allocator. Accepted Design and <code>prototype/</code> remain unchanged pending review and defect resolution.</p>
 <h2 id="problem-and-motivation-2"><a class="header" href="#problem-and-motivation-2">Problem and motivation</a></h2>
-<h3 id="why-the-accepted-design-maps-tenant-memory-through-a-vma"><a class="header" href="#why-the-accepted-design-maps-tenant-memory-through-a-vma">Why the accepted design maps tenant memory through a VMA</a></h3>
-<p>In Asterinas, the kernel proper tracks user memory regions (<code>Vmar</code>) and <strong>edits individual page-table entries through OSTD’s fine-grained <code>VmSpace</code> and <code>CursorMut</code> interface</strong>. In a kernelet, each carrier runs as a Linux user task. Linux handles a user task’s address-space switches, shared kernel mappings, and cross-CPU TLB flushes through <code>mm_struct</code>. So the endovisor pairs each <code>VmSpace</code> with one Linux <code>mm_struct</code> (<a href="#the-problem">Tenant memory on Linux’s page tables</a>). A carrier switches to that <code>mm_struct</code> before entering user mode, so the processor walks the hardware page table at <code>mm-&gt;pgd</code>.</p>
+<h3 id="why-the-accepted-design-clashes-with-ostds-memory-interface"><a class="header" href="#why-the-accepted-design-clashes-with-ostds-memory-interface">Why the accepted design clashes with OSTD’s memory interface</a></h3>
+<p>Without hardware virtualization, a kernelet runs inside Linux’s kernel address space on Linux carrier threads. Asterinas’s kernel proper manages address regions, demand paging, and copy-on-write above OSTD’s page-table cursor, <code>CursorMut</code> (<code>map</code>, <code>unmap</code>, <code>protect_next</code>, <code>query</code>, including <code>PROT_NONE</code>), backed by a <strong>grant</strong> (the fixed block of physical RAM frames Linux allocates to a sandbox at startup).</p>
 <div class="background">
-<p><strong>Asterinas: <code>VmSpace</code> and <code>CursorMut</code> interface.</strong> In Asterinas OSTD, <code>VmSpace::cursor_mut()</code> locks the page-table subtree covering <code>va</code> under an atomic-mode guard (<code>AsAtomicModeGuard</code>) and returns a <code>CursorMut</code> that edits individual page-table entries and transfers <code>UFrame</code> reference-counted ownership into and out of PTEs:</p>
-<pre><code class="language-rust">impl VmSpace {
-    pub fn cursor_mut&lt;'a, G: AsAtomicModeGuard&gt;(
-        &amp;'a self,
-        guard: &amp;'a G,
-        va: &amp;Range&lt;Vaddr&gt;,
-    ) -&gt; Result&lt;CursorMut&lt;'a&gt;&gt;;
-}
-
-impl&lt;'a&gt; CursorMut&lt;'a&gt; {
-    // Maps one frame at the current slot and advances by one page; panics if already mapped.
-    pub fn map(&amp;mut self, frame: UFrame, prop: PageProperty);
-
-    // Clears mappings in `len` bytes, drops each unmapped `UFrame`, and returns the page count.
-    pub fn unmap(&amp;mut self, len: usize) -&gt; usize;
-
-    // Finds the next mapped page within `len` bytes and edits its flags/cache policy in place.
-    pub fn protect_next(
-        &amp;mut self,
-        len: usize,
-        op: impl FnMut(&amp;mut PageFlags, &amp;mut CachePolicy),
-    ) -&gt; Option&lt;Range&lt;Vaddr&gt;&gt;;
-
-    pub fn query(&amp;mut self) -&gt; Result&lt;(Range&lt;Vaddr&gt;, Option&lt;VmQueriedItem&lt;'_&gt;&gt;)&gt;;
-    pub fn find_next(&amp;mut self, len: usize) -&gt; Option&lt;Vaddr&gt;;
-    pub fn jump(&amp;mut self, va: Vaddr) -&gt; Result&lt;()&gt;;
-}</code></pre>
+<p><strong>Linux: <code>struct mm_struct</code>, VMAs, and <code>VM_PFNMAP</code>.</strong> Each process’s <code>struct mm_struct</code> pairs a tree of virtual memory areas (<code>mm_mt</code>, guarded by the sleepable <code>mmap_lock</code>) with its top-level page-table root (<code>pgd</code>). Each VMA (<code>struct vm_area_struct</code>) tracks one user address range, its permissions, and its fault or cleanup callbacks. Marking a VMA <code>VM_PFNMAP</code> (paired with <code>_PAGE_SPECIAL</code> leaf PTEs on <code>x86_64</code>) tells Linux not to reference-count, swap, or migrate mapped physical frames through that VMA.</p>
 </div>
 
-<p>In the accepted design, vOSTD delegates page-table updates through the endovisor’s service table, and the endovisor applies them under Linux locks. To implement those services in a kernel module without patching Linux’s memory-management code, the endovisor uses Linux’s exported symbols (<code>EXPORT_SYMBOL</code> or <code>EXPORT_SYMBOL_GPL</code>) (<a href="#the-kernelet-abi">The kernelet ABI</a>). <strong>Linux’s exported helpers for editing page tables only operate on a virtual memory area (VMA).</strong> An ordinary VMA lets Linux free, swap, or migrate mapped pages through <code>struct page</code> without notifying Asterinas, leaving its <code>Frame</code> handles stale or dangling. To skip <code>struct page</code> management, the endovisor attaches one <code>VM_PFNMAP</code> VMA across the whole user range <code>[0x10000, 2^47 − 4 KiB)</code>.</p>
-<p>With that VMA in place, the endovisor maps granted frames with per-page protections through <code>vmf_insert_pfn_prot()</code> and clears entries through <code>zap_vma_ptes()</code>. Linux receives tenant page faults, so the VMA forwards them to vOSTD through <code>fault</code> (missing entries) and <code>pfn_mkwrite</code> (writes to present read-only entries). Because Linux holds locks during those callbacks, they save the fault so the <code>on_resume</code> exit hook delivers it to vOSTD after Linux unlocks.</p>
-<div class="background">
-<p><strong>Linux: <code>VM_PFNMAP</code> and <code>_PAGE_SPECIAL</code>.</strong> In an ordinary VMA, Linux manages every mapped physical page through <code>struct page</code> (reference counting, freeing, swapping, and migration). Marking a VMA <code>VM_PFNMAP</code> tells Linux not to manage its mapped physical pages through <code>struct page</code>. Linux writes raw frame numbers and sets <code>_PAGE_SPECIAL</code> on each entry so kernel page-table walks skip <code>struct page</code> lookups.</p>
-</div>
-
-<p><img src="images/accepted-design-vma-architecture.png" alt="Accepted design: mapping tenant memory through a full-range VM_PFNMAP VMA"></p>
-<h3 id="linux-vma-constraints"><a class="header" href="#linux-vma-constraints">Linux VMA constraints</a></h3>
-<p>Implementing OSTD’s page-table API on a Linux VMA creates two root mismatches: granularity and semantics. In Asterinas, <code>Vmar</code> is already the virtual-memory-area layer: the kernel proper has already resolved regions and permissions before calling OSTD. <strong>The granularity mismatch therefore forces every single-page OSTD call through an extra, redundant Linux VMA path</strong> (<code>mmap_lock</code>, VMA lookup, and VMA helpers), causing the overhead below, while the semantic mismatch imposes two core constraints.</p>
-<h4 id="1-sleepable-vma-helpers-clash-with-non-sleeping-cursors"><a class="header" href="#1-sleepable-vma-helpers-clash-with-non-sleeping-cursors">1. Sleepable VMA helpers clash with non-sleeping cursors</a></h4>
-<div class="background">
-<p><strong>Asterinas: <code>CursorMut</code> and atomic mode.</strong> <code>VmSpace::cursor_mut()</code> requires an <code>AsAtomicModeGuard</code> (a preemption, spin-lock, or IRQ guard) and locks the target page-table subtree with spin locks. Because <code>map</code>, <code>protect_next</code>, and <code>unmap</code> edit in-memory entries without sleeping, callers may hold spin locks or disable interrupts around them.</p>
-<p><strong>Linux: sleeping locks and <code>mmap_lock</code>.</strong> Sleeping yields the CPU to another thread, so sleeping under a spin lock forces other CPUs to spin or deadlock. Linux’s <code>mmap_lock</code> is a sleepable reader-writer lock, <code>vmf_insert_pfn_prot()</code> can sleep during page-table allocation, and <code>zap_vma_ptes()</code> yields at <code>cond_resched()</code> points.</p>
-</div>
-
-<p>Because <code>vm_map</code>, <code>vm_protect</code>, <code>vm_unmap</code>, and <code>vm_destroy</code> take <code>mmap_lock</code> and call sleepable VMA helpers, <strong>vOSTD cannot use native non-sleeping page-table locks or destroy address spaces directly on drop</strong>. That forces two extra host-blocking and deferral mechanisms: vOSTD replaces <code>CursorMut</code>’s page-table spin locks with a <strong>custom sleepable range lock backed by host <code>vm_wait</code> and <code>vm_wake</code> futex services</strong>, and because <code>VmSpace::activate()</code> in Asterinas can drop the last reference to an old <code>VmSpace</code> with interrupts disabled, vOSTD must queue destroyed spaces on a <strong>deferred <code>retire list</code></strong> drained at later sleeping points. As a secondary caveat, sleeping in Linux also narrows OSTD’s <code>AsAtomicModeGuard</code> contract by forbidding <code>CursorMut</code> calls under a spin lock or with virtual interrupts off (<a href="#the-rule-about-sleeping">Rule 2</a>); current Asterinas <code>Vmar</code> paths hold sleepable locks with plain <code>disable_preempt()</code> and do not trigger that check, though any future caller relying on OSTD’s spin-lock or IRQ-disabled guarantee would be halted.</p>
-<h4 id="2-linuxs-vma-helpers-lack-the-per-entry-semantics-cursormut-needs"><a class="header" href="#2-linuxs-vma-helpers-lack-the-per-entry-semantics-cursormut-needs">2. Linux’s VMA helpers lack the per-entry semantics <code>CursorMut</code> needs</a></h4>
-<p>Handing page tables to a Linux VMA strips vOSTD of direct control over both <strong>single-entry operations</strong> and <strong>PTE bit encodings</strong>. To bridge those gaps, the accepted design falls back on <strong>extra page-table walks</strong> and a <strong>parallel side table outside the page table</strong>.</p>
-<p><strong>Operation-semantic gaps (forcing redundant walks).</strong> Linux’s exported VMA helpers are built for coarse range management, not OSTD’s per-entry <code>CursorMut</code> contract:</p>
+<p>In the <a href="#tenant-memory-on-linuxs-page-tables">accepted design</a>, <code>vOSTD</code> serves <code>query</code> from the page table and a software <code>withheld</code> set, while <code>map</code>, <code>unmap</code>, and <code>protect_next</code> cross into the endovisor to edit a full-range <code>VM_PFNMAP</code> VMA through Linux’s exported helpers. Three architectural tensions follow:</p>
 <ul>
-<li><strong>Unmapping (<code>unmap</code>) must pre-walk to recover frames.</strong> Asterinas tracks physical-frame lifetimes with <code>Frame</code> reference counts, so <code>CursorMut::unmap()</code> must retrieve and drop every unmapped frame. Because <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L1952"><code>zap_vma_ptes()</code></a> clears entries and returns <code>void</code>, <strong>vOSTD must walk the page table in software before calling <code>vm_unmap</code></strong> just to collect the frame numbers.</li>
-<li><strong>Mapping (<code>map</code>) must post-walk to verify the write.</strong> <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L2403"><code>vmf_insert_pfn_prot()</code></a> silently leaves an already-populated PTE unchanged while still reporting success. To confirm the requested frame was actually installed, <strong>the endovisor runs a second page-table walk after insertion</strong> to verify the slot’s PFN.</li>
-<li><strong>Changing permissions (<code>protect_next</code>) goes through a range walker.</strong> Because Linux does not export page-table lock helpers to modules, <code>vm_protect</code> cannot update one PTE directly and instead invokes the range-walking helper <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L2983"><code>apply_to_page_range()</code></a> for a single page.</li>
+<li><strong>Non-sleeping cursors vs. sleepable VMA helpers:</strong> OSTD permits callers to hold spin locks or disable interrupts around <code>CursorMut</code>, whereas Linux’s <code>mmap_lock</code>, <code>vmf_insert_pfn_prot()</code>, and <code>zap_vma_ptes()</code> can sleep. <code>vOSTD</code> must therefore add a sleepable range lock for contending cursors and defer <code>VmSpace::drop()</code> onto a retire list (<a href="#the-range-lock">What vOSTD adds on top</a>).</li>
+<li><strong>Measured host-crossing cost:</strong> In five-boot VM medians (<em>Direct page-table updates in vOSTD</em>), single-page <code>CursorMut::map()</code> (<code>map_single</code>) takes 447 cycles (140 ns, 43% of a native Linux anonymous fault), and prototype <code>fork_64m</code> takes 7.85 ms versus 0.337 ms for native Linux <code>fork()</code> over 64 MiB (<code>16,384</code> private 4 KiB pages with <code>MADV_NOHUGEPAGE</code>; the two runs differ in frame layout and scope, so end-to-end benchmarks remain necessary). Batching amortizes bulk <code>munmap</code> while leaving per-fault crossings and sleeping locks intact.</li>
+<li><strong>Trust boundary:</strong> Under direct writes, per-mapping grant checks move from the endovisor into <strong>trusted, operator-compiled <code>vOSTD</code></strong> (the same <a href="#the-same-kernel-a-different-framework">framekernel trust boundary</a> that prevents safe kernel-proper Rust from forging physical addresses), while Linux keeps whole-sandbox quotas and reclamation at the grant boundary.</li>
 </ul>
-<p><strong>PTE-encoding conflict (forcing the <code>withheld</code> side table).</strong> Because Linux’s fault handler interprets entries inside the shared VMA, vOSTD cannot use Asterinas’s encoding for mapped no-read (<code>PROT_NONE</code>) pages:</p>
-<div class="background">
-<p><strong>Asterinas and Linux: no-read (<code>PROT_NONE</code>) pages.</strong> A program can call <code>mprotect(PROT_NONE)</code> to block all access to a page while keeping its data intact. On x86-64, PTEs have no separate read bit (any entry with <code>Present = 1</code> is readable), and <code>Vmar</code> stores no physical frame numbers. Asterinas therefore encodes a mapped <code>PROT_NONE</code> page directly in the PTE by keeping its frame number with <code>Present = 0</code>. Linux’s VMA fault handler, however, reads a nonempty, non-present PTE as a swap entry, a NUMA-balancing marker, or a spurious fault.</p>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>64-bit PTE state</th><th>PFN bits (12..51)</th><th>Present bit (0)</th><th>CPU hardware</th><th>Asterinas meaning</th><th>Linux VMA fault handler</th></tr>
-</thead>
-<tbody>
-<tr><td>Normal mapped page</td><td>Frame number</td><td><code>1</code></td><td>Translates (always readable)</td><td>Mapped readable page</td><td>Normal present page</td></tr>
-<tr><td>Empty slot</td><td><code>0</code></td><td><code>0</code></td><td>Raises <code>#PF</code></td><td>Unmapped</td><td>Calls VMA <code>fault</code> callback</td></tr>
-<tr><td>Nonempty, non-present</td><td>Frame number</td><td><code>0</code></td><td>Raises <code>#PF</code></td><td>Mapped <code>PROT_NONE</code> page</td><td>Swap, NUMA, or spurious fault</td></tr>
-</tbody>
-</table>
-</div>
-</div>
-
-<p>Because Linux misinterprets a nonempty, non-present PTE, <strong>vOSTD clears the Linux entry to <code>0</code> and stores <code>PROT_NONE</code> frames in a separate spin-locked <a href="#a-page-without-read-permission">withheld set</a></strong>. Every <code>map</code>, <code>unmap</code>, <code>protect_next</code>, and <code>query</code> must then lock and reconcile two separate data structures (the hardware page table and the <code>withheld</code> map) to reconstruct a single address space.</p>
-<p><strong>Note on exception delivery.</strong> Relying on the VMA’s <code>fault</code> and <code>pfn_mkwrite</code> callbacks to avoid a trap-entry hook also splits user exceptions across two host paths: in-VMA missing and write-RO faults enter VMA callbacks (which rebuild the x86 error code from Linux flags), whereas out-of-VMA faults, NX fetches, and traps such as <code>#GP</code> fall through to POSIX signals that <a href="#coming-back-by-an-exception"><code>on_resume</code></a> must drain before Linux kills the carrier. That split is an artifact of using VMA callbacks rather than an unavoidable VMA constraint, and it means removing the VMA sacrifices no clean exception mechanism.</p>
-<h3 id="what-that-choice-costs"><a class="header" href="#what-that-choice-costs">What that choice costs</a></h3>
-<p>That per-page host VMA overhead hits the memory paths behind demand faults, <code>mprotect</code>, <code>fork</code>, and <code>munmap</code>. We measured five-boot medians on one KVM virtual machine (2 vCPUs, 512 MiB RAM, Linux 6.12, 3.19 GHz Ryzen 7 5800H). Three common paths show where the cost lands:</p>
+<h3 id="why-bypassing-linuxs-vma-apis-requires-systematic-analysis"><a class="header" href="#why-bypassing-linuxs-vma-apis-requires-systematic-analysis">Why bypassing Linux’s VMA APIs requires systematic analysis</a></h3>
+<p>Writing page tables directly eliminates sleepable VMA calls on hot paths, but exposes shared kernel state along four axes:</p>
 <ul>
-<li>
-<p><strong>Single-page demand fault.</strong> A tenant page fault runs a Linux VMA lookup and the <code>fault</code> callback before the kernel proper maps one frame. That <code>vm_map</code> call acquires <code>mmap_read_lock()</code>, looks up the VMA, inserts the frame under a page-table lock, and verifies the slot. One <code>map</code> call takes <strong>447 cycles (140 ns)</strong>, and mapping 512 pages under one cursor takes <strong>472 cycles (148 ns) per page</strong>. Native Linux on the same host finishes a full anonymous fault in <strong>323 ns</strong>, so <strong>one <code>vm_map</code> call takes 43% of a native fault</strong>.</p>
-</li>
-<li>
-<p><strong>Large permission change or <code>fork</code>.</strong> Large <code>protect_next</code> loops and <code>fork</code> repeat that per-page host path across every mapped writable page. Protecting 2 MiB read-only and flushing the TLB takes <strong>243,808 cycles (76.3 µs, ~476 cycles per page)</strong>. Copying 64 MiB of copy-on-write page tables (16,384 entries, reusing 256 frames and without task creation) takes <strong>7.85 ms (25.07 M cycles)</strong>. On the same VM, native Linux finishes a full <code>fork()</code> of 64 MiB (16,384 private 4 KiB pages, <code>MADV_NOHUGEPAGE</code>) in <strong>0.337 ms</strong>. That narrower page-table copy runs <strong>23x slower than native <code>fork()</code></strong>.</p>
-</li>
-<li>
-<p><strong>Large <code>munmap</code> and the limit of batching.</strong> Unmapping 64 MiB in one <code>vm_unmap</code> call takes <strong>872,480 cycles (0.27 ms, ~53 cycles per page)</strong>, including vOSTD’s pre-walk to collect frames. One range call amortizes host crossings and <code>mmap_read_lock()</code> across large contiguous regions, so batched host services are a serious alternative. Batching does not remove the host crossing on single-page demand faults, and it leaves both Linux VMA constraints intact.</p>
-</li>
+<li><strong>Hidden host paths:</strong> Unrelated subsystems (<code>/proc</code>, <code>perf</code>, memory compaction, memory-failure handling) reach user page tables or physical frames outside standard mapping APIs.</li>
+<li><strong>Unwritten software rules on hardware bits:</strong> Entries valid to the CPU MMU can violate Linux kernel invariants and trigger silent permission restoration, in-place entry clearing, or NMI loops.</li>
+<li><strong>Concurrency and asynchronous events:</strong> Multicore TLBs, lockless/NMI page-table walkers, and <code>SIGKILL</code> overlap page-table edits and teardown.</li>
+<li><strong>Configuration and LTS drift:</strong> Internal Linux MM paths carry no stability guarantees across <code>.config</code> changes or LTS kernel upgrades.</li>
 </ul>
 <h2 id="proposed-change-2"><a class="header" href="#proposed-change-2">Proposed change</a></h2>
-<h3 id="why-we-split-mm_struct"><a class="header" href="#why-we-split-mm_struct">Why we split <code>mm_struct</code></a></h3>
-<p>OSTD’s page-table interface is per-page and non-sleepable, while Linux’s VMA interface is coarse-grained and sleepable. Three intuitive strawman approaches try to fix this mismatch: move region management out of the kernel proper, batch or bridge the two interfaces over a Linux VMA, or drop Linux’s <code>mm_struct</code>.</p>
-<ul>
-<li>
-<p><strong>Strawman 1: move region management to match Linux’s VMA model.</strong> Pushing <code>Vmar</code> and paging policy below the kernel proper either <strong>bloats the trusted computing base (TCB)</strong> if placed in vOSTD or <strong>removes the tenant’s own memory manager</strong> if delegated to Linux.</p>
-</li>
-<li>
-<p><strong>Strawman 2: batch or bridge the two interfaces over a Linux VMA.</strong> Batching PTE updates (either by widening OSTD into explicit range calls such as <code>map_range</code> and <code>protect_range</code>, which also <strong>forces edits to the kernel proper</strong>, or by buffering updates inside vOSTD) only amortizes large contiguous ranges while <strong>leaving single-page demand faults unbatched and inheriting Linux’s sleepable VMA locks and both semantic constraints</strong>. Exporting a custom non-sleepable PTE API from Linux <strong>breaks the minimal-patch goal</strong> and duplicates Linux’s memory-management code. Caching updates in a separate software table and syncing them to Linux on first access <strong>adds an extra <code>#PF</code> trap to every new page</strong>.</p>
-</li>
-<li>
-<p><strong>Strawman 3: drop Linux’s <code>mm_struct</code>.</strong> Letting vOSTD own user page tables and <code>CR3</code> without <code>mm_struct</code> fails because each carrier runs as a Linux task. After preemption or CPU migration, Linux reloads <code>CR3</code> from <code>current-&gt;mm-&gt;pgd</code>. Linux syncs the shared kernel half (slots <code>256..511</code>) inside <code>mm-&gt;pgd</code> and tracks which physical CPUs cache translations (<code>mm_cpumask</code>) for cross-CPU TLB flushes. Dropping <code>mm_struct</code> <strong>breaks carrier scheduling, kernel mappings, and TLB coherence</strong>.</p>
-</li>
-</ul>
-<p>Dropping <code>mm_struct</code> fails because Linux bundles two separable roles inside one struct:</p>
-<ol>
-<li><strong>Hardware MMU multiplexing.</strong> Linux switches <code>CR3</code>, syncs the shared kernel half of <code>mm-&gt;pgd</code>, and runs cross-CPU TLB flushes.</li>
-<li><strong>User virtual-memory management.</strong> Linux tracks VMAs under <code>mmap_lock</code>, runs fault callbacks, and allocates user lower page tables.</li>
-</ol>
-<p>The kernelet needs Linux for the first role, while <code>Vmar</code> and vOSTD handle the second.</p>
-<p><em>Selected fields from Linux v6.12 <a href="https://elixir.bootlin.com/linux/v6.12/source/include/linux/mm_types.h#L790"><code>include/linux/mm_types.h</code></a> (with x86 <code>mm_context_t</code> in <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/include/asm/mmu.h#L23"><code>arch/x86/include/asm/mmu.h</code></a>):</em></p>
-<pre><code class="language-c">struct mm_struct {
-    // Role 1: Hardware MMU multiplexing (kept in Linux)
-    pgd_t *pgd;                         // L4 root page table loaded into `CR3`
-    atomic_t mm_users;                  // Active users of this `mm_struct` shell
-    atomic_t mm_count;                  // Lifetime reference count of `mm_struct`
-    mm_context_t context;               // x86 `ctx_id` and `tlb_gen` for PCIDs
-
-    // Role 2: User virtual-memory management (left empty; owned by `Vmar` and vOSTD)
-    struct maple_tree mm_mt;            // VMA maple tree (empty)
-    int map_count;                      // Number of VMAs (`0`)
-    struct rw_semaphore mmap_lock;      // Sleeping VMA lock (unused on PTE updates)
-    spinlock_t page_table_lock;         // Linux page-table lock (unused)
-    atomic_long_t pgtables_bytes;       // Linux page-table byte counter (`0`)
-    struct percpu_counter rss_stat[NR_MM_COUNTERS]; // Linux RSS counters (`0`)
-
-    // Role 1: Hardware MMU multiplexing (flexible array at the end of `mm_struct`)
-    unsigned long cpu_bitmap[];         // Backing storage for `mm_cpumask(mm)`
-};
-</code></pre>
-<p>We split <code>mm_struct</code> along this boundary. Linux keeps the VMA-free shell for hardware MMU multiplexing. vOSTD allocates lower user tables (levels 1 to 3) from the sandbox grant and writes user L4 slots (<code>0..255</code>) and lower-level entries in memory. The x86-64 MMU walks the hardware page table at <code>CR3</code> without reading Linux VMAs. Because all lower tables live inside the grant, <code>KLET_KILL</code> reclaims sandbox memory whole without walking kernelet page tables.</p>
-<h3 id="overview-2"><a class="header" href="#overview-2">Overview</a></h3>
-<p>Four layers divide address-space management across the split <code>mm_struct</code>:</p>
-<ul>
-<li><strong>kernel proper (unchanged).</strong> Owns virtual-memory policy (<code>Vmar</code>) and drives OSTD’s <code>VmSpace</code>, <code>CursorMut</code>, and <code>TlbFlusher</code> interfaces.</li>
-<li><strong>vOSTD.</strong> Allocates lower user page tables (levels 1 to 3) from the sandbox grant, updates user-half mappings (<code>0..255</code>) directly in memory, accesses tenant memory through the hardware MMU, and calls the host only for address-space lifecycle, <code>CR3</code> activation, and TLB flushes (<code>vm_create</code>, <code>vm_activate</code>, <code>vm_flush</code>, and <code>vm_destroy</code>).</li>
-<li><strong>endovisor.</strong> Implements those four host services over VMA-free <code>mm_struct</code> shells and forwards tenant traps and user-copy faults between Linux and vOSTD.</li>
-<li><strong>Linux.</strong> Multiplexes the hardware MMU: allocates the root table (<code>mm-&gt;pgd</code>), keeps the shared kernel half (<code>256..511</code>) synchronized, reloads <code>CR3</code> on task switches, executes cross-CPU TLB flushes, and owns the IDT.</li>
-</ul>
-<p>This split removes the <code>VM_PFNMAP</code> VMA and every host service or workaround built around it: per-page page-table services (<code>vm_map</code>, <code>vm_protect</code>, <code>vm_unmap</code>), the sleepable range lock (<code>vm_wait</code>, <code>vm_wake</code>), the <code>withheld</code> set, and software page-table walking for user copies.</p>
+<h3 id="how-linux-memory-is-organized-and-where-kernelet-fits"><a class="header" href="#how-linux-memory-is-organized-and-where-kernelet-fits">How Linux memory is organized and where Kernelet fits</a></h3>
+<p>Linux’s memory subsystem separates into four strictly layered bands, with <strong>Kernelet (<code>vOSTD</code>)</strong> and <strong>three Linux host access paths</strong> interacting on the shared middle layers:</p>
 <pre class="mermaid">flowchart TB
-    subgraph Left["Kernelet (user-half owner)"]
-        direction TB
-        KP["kernel proper: Vmar policy"] --&gt; VO["vOSTD: CursorMut and grant tables"]
+    subgraph L4["Layer 4: Callers (Kernelet &amp; Linux Host Subsystems)"]
+        VOS["Kernelet (vOSTD)&lt;br/&gt;CursorMut"]
+        H1["Host VMA callers&lt;br/&gt;(faults, /proc, exit_mmap)"]
+        H2["Host VMA-bypassing paths&lt;br/&gt;(gup_fast, perf, ptdump, CR3)"]
+        H3["Host PFN scanners&lt;br/&gt;(compaction, hotplug, MCE)"]
     end
 
-    subgraph Right["Host (MMU multiplexer)"]
-        direction TB
-        EN["endovisor: 4 control services and trap forwarding"] --&gt; LN["Linux: VMA-free mm_struct, CR3, TLB"]
+    subgraph L3["Layer 3: Virtual Address Space (struct mm_struct)"]
+        VMA["VMA tree (mm-&gt;mm_mt)"]
+        PT["Page tables (mm-&gt;pgd -&gt; PUD / PMD / PTE)"]
+        VMA --&gt; PT
     end
 
-    subgraph PT["Split 4-level page table"]
-        direction TB
-        PGD["L4 root: mm-&gt;pgd (loaded in CR3)"]
-        PGD --&gt; UH["User half: slots 0..255"]
-        PGD --&gt; KH["Kernel half: slots 256..511"]
-        UH --&gt; L31["L3-L1 tables and tenant frames (in grant)"]
+    subgraph L2["Layer 2: Physical Memory Management"]
+        L2M["Allocator, memcg, struct page &amp; sandbox grant"]
     end
 
-    VO -- "4 control services" --&gt; EN
-    VO -- "direct writes via linear_map_base" --&gt; UH
-    LN -- "allocates mm-&gt;pgd and syncs kernel half" --&gt; KH
+    subgraph L1["Layer 1: Hardware"]
+        L1H["CPU MMU / TLB (CR3, PCID, PTI) &amp; Physical RAM (PFNs, PAT)"]
+    end
+
+    VOS -- "Approach 1" --&gt; VMA
+    VOS == "Approach 2 (direct)" ==&gt; PT
+
+    H1 -- "Path 1" --&gt; VMA
+    H2 -. "Path 2: bypasses VMA" .-&gt; PT
+    H3 -. "Path 3: bypasses mm_struct" .-&gt; L2M
+
+    PT -- "table &amp; leaf frames" --&gt; L2M
+    PT -- "MMU walk" --&gt; L1H
+    L2M -- "RAM frames" --&gt; L1H
 </pre>
 
-<p>Linux maps all physical RAM inside slots <code>256..511</code> starting at a fixed kernel offset (<code>linear_map_base</code>). So vOSTD reads and writes any <code>VmSpace</code> table at <code>linear_map_base + paddr</code> without switching <code>CR3</code>. The protocol below spans six steps across the lifecycle of a tenant address space:</p>
-<pre class="mermaid">sequenceDiagram
-    participant KP as kernel proper
-    participant VO as vOSTD
-    participant EN as endovisor and Linux
-    participant HW as CPU and MMU
-
-    Note over KP,HW: 1. Create address space
-    KP-&gt;&gt;VO: VmSpace::new()
-    VO-&gt;&gt;EN: vm_create()
-    EN--&gt;&gt;VO: root_paddr = __pa(mm-&gt;pgd) (VMA-free mm_struct)
-
-    Note over KP,HW: 2. Activate space on carrier
-    KP-&gt;&gt;VO: VmSpace::activate()
-    VO-&gt;&gt;EN: vm_activate(root_paddr)
-    EN--&gt;&gt;VO: switch current-&gt;mm and CR3 (non-sleeping)
-    VO-&gt;&gt;VO: record active space, then drop old VmSpace ref
-
-    Note over KP,HW: 3. Update PTEs (no host crossings)
-    KP-&gt;&gt;VO: CursorMut::map / protect_next / unmap
-    VO-&gt;&gt;VO: allocate L1-L3 from grant, edit PTEs in memory
-
-    Note over KP,HW: 4. Flush TLBs
-    KP-&gt;&gt;VO: TlbFlusher::dispatch_tlb_flush()
-    VO-&gt;&gt;EN: vm_flush(root_paddr, va, len)
-    EN--&gt;&gt;VO: cross-CPU TLB shootdown complete
-
-    Note over KP,HW: 5. Run user code and handle faults (without VMAs)
-    KP-&gt;&gt;VO: UserMode::execute()
-    VO-&gt;&gt;EN: user_run(ctx)
-    EN-&gt;&gt;HW: run tenant code directly on active CR3
-    HW-&gt;&gt;EN: user #PF or trap enters Linux IDT
-    EN--&gt;&gt;VO: hot user #PF enters vOSTD directly via on_exception (cold traps defer via on_resume)
-    VO--&gt;&gt;KP: ReturnReason::UserException (map page in Step 3 or signal tenant)
-
-    Note over KP,HW: 6. Destroy address space (drop or KLET_KILL)
-    KP-&gt;&gt;VO: drop(VmSpace)
-    VO-&gt;&gt;VO: detach L3 subtrees from slots 0..255
-    VO-&gt;&gt;EN: vm_destroy(root_paddr) (non-sleeping)
-    EN--&gt;&gt;VO: ensure 0..255 cleared, flush caches, retire mm asynchronously
-    VO-&gt;&gt;VO: reclaim L3-L1 tables and remaining frames after host grace period
-</pre>
-
-<ol>
-<li><strong>Create (<code>VmSpace::new</code>).</strong> vOSTD calls <code>vm_create()</code>, and the endovisor allocates a VMA-free <code>mm_struct</code> and returns <code>root_paddr</code> (<code>__pa(mm-&gt;pgd)</code>). With no anonymous file, VMA setup, or <code>CR3</code> switch, creating an address space stays lightweight, and keying spaces by <code>root_paddr</code> removes the 64-space limit.</li>
-<li><strong>Activate (<code>VmSpace::activate</code>).</strong> vOSTD calls <code>vm_activate(root_paddr)</code>, which switches <code>current-&gt;mm</code> and <code>CR3</code> immediately without sleeping. vOSTD drops the previous <code>Arc&lt;VmSpace&gt;</code> only after <code>vm_activate()</code> returns so no carrier ever runs on a freed <code>mm</code>.</li>
-<li><strong>Update PTEs (<code>map</code>, <code>protect_next</code>, <code>unmap</code>).</strong> vOSTD edits user L4 slots (<code>0..255</code>) and lower tables directly in memory with zero per-page host crossings, allocating L1 to L3 tables from its pre-granted memory pool without sleeping. No-read (<code>PROT_NONE</code>) pages are encoded directly in leaf PTEs (removing the <code>withheld</code> set), and <code>unmap</code> issues one <code>vm_flush()</code> per range before releasing frames.</li>
-<li><strong>Flush TLBs (<code>TlbFlusher::dispatch_tlb_flush</code>).</strong> After tightening permissions or unmapping pages, vOSTD calls <code>vm_flush()</code> so Linux flushes stale TLBs across CPUs. Because user copies also use the hardware MMU and TLB, one <code>vm_flush()</code> revokes both user-mode translations and concurrent kernel copies.</li>
-<li><strong>Run user code and handle faults (<code>UserMode::execute</code> and user copies).</strong> Once an address space is active on <code>CR3</code>, both tenant execution and kernel-mode user copies translate user addresses directly through the hardware MMU at native speed. Because <code>mm_struct</code> has no VMAs, Linux cannot forward page faults through VMA callbacks. Instead, when user code hits a normal user-address <code>#PF</code> (hot path, where Linux has already enabled interrupts on the normal task context), <code>on_exception</code> switches directly into vOSTD before VMA lookup (just like <code>on_syscall</code>) so the kernel proper can demand-map the page (Step 3) and return straight to user mode without <code>TIF_NOTIFY_RESUME</code>. Cold traps that run with interrupts disabled or on an IST (such as kernel-address <code>#PF</code>, <code>#GP</code>, <code>#UD</code>, or <code>#DB</code>) save the raw exception in <code>on_exception</code> and defer delivery to <code>on_resume</code> once Linux exits the trap frame. When a direct kernel-mode user copy faults on an unmapped or read-only page, the host redirects to vOSTD’s fault recovery path so the kernel proper can resolve the fault and retry the copy.</li>
-<li><strong>Destroy (<code>drop(VmSpace)</code> or <code>KLET_KILL</code>).</strong> On normal <code>drop(VmSpace)</code>, vOSTD detaches the L3 subtrees from user slots <code>0..255</code> and calls non-sleeping <code>vm_destroy()</code>, which ensures slots <code>0..255</code> are cleared, flushes paging caches, and retires <code>mm_struct</code> asynchronously after an RCU grace period; once that grace period completes, vOSTD reclaims the detached L1 to L3 tables and remaining frames without sleeping. On <code>KLET_KILL</code>, the endovisor evicts all carriers, clears user slots on every remaining <code>mm</code>, drains all pending RCU retirements, and reclaims the sandbox grant whole.</li>
-</ol>
+<p>The diagram highlights the core tradeoff between the two approaches:</p>
+<ul>
+<li><strong>Approach 1 (Host-managed, accepted baseline):</strong> <code>vOSTD</code> updates user mappings through Linux’s VMA helpers (sharing <strong>Path 1</strong> with normal host callers). Linux remains in full control of page tables, at the cost of host crossings and sleepable VMA locks.</li>
+<li><strong>Approach 2 (Direct writes by <code>vOSTD</code>):</strong> <code>vOSTD</code> writes user page-table entries directly to avoid VMA locks. Even when VMAs are bypassed or absent, Linux still reaches the same shared state through <strong>Path 2</strong> (VMA-bypassing walkers and <code>CR3</code> accesses at Layer 3) and <strong>Path 3</strong> (direct PFN/<code>struct page</code> scanners at Layer 2).</li>
+</ul>
+<p>Across the four layers, responsibility splits cleanly between what Linux always retains and what Kernelet must uphold:</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Operation or event</th><th>Accepted design</th><th>Proposed design</th></tr>
+<tr><th style="text-align: left">Layer</th><th style="text-align: left">What Linux keeps</th><th style="text-align: left">What Kernelet (<code>vOSTD</code>) does or must uphold</th></tr>
 </thead>
 <tbody>
-<tr><td><code>VmSpace::new()</code></td><td><code>vm_create</code> builds <code>mm</code>, file, and <code>VM_PFNMAP</code> VMA</td><td><code>vm_create</code> allocates VMA-free <code>mm_struct</code>, returns <code>root_paddr</code></td></tr>
-<tr><td><code>VmSpace::activate()</code></td><td>Records space, switches before user entry</td><td><code>vm_activate</code> switches <code>current-&gt;mm</code> and <code>CR3</code> immediately without sleeping</td></tr>
-<tr><td><code>CursorMut::map()</code></td><td><code>vm_map</code> crossing (or <code>withheld</code> set if <code>!R</code>)</td><td>vOSTD allocates grant tables and writes PTE in memory</td></tr>
-<tr><td><code>CursorMut::protect_next()</code></td><td><code>vm_protect</code> crossing (or <code>unmap</code>/<code>map</code> if <code>!R</code>)</td><td>vOSTD updates PTE in memory (including <code>!R</code>)</td></tr>
-<tr><td><code>CursorMut::unmap()</code></td><td>Pre-walk, heap <code>Vec</code>, <code>vm_unmap</code>, RCU wait</td><td>Two-pass leaf clear, <code>vm_flush</code>, drop frames</td></tr>
-<tr><td><code>TlbFlusher::dispatch_tlb_flush()</code></td><td><code>vm_flush</code> (<code>flush_tlb_mm_range()</code>)</td><td><code>vm_flush</code> (<code>flush_tlb_mm_range()</code>)</td></tr>
-<tr><td><code>VmSpace::reader()</code> / <code>writer()</code></td><td>Software page-table walk (<code>copy_regions()</code>) + vOSTD RCU</td><td>Direct hardware MMU copy with validated fault recovery</td></tr>
-<tr><td><code>VmSpace</code> drop / <code>KLET_KILL</code></td><td><code>zap_vma_ptes</code> and sleepable <code>vm_destroy</code></td><td>Non-sleeping <code>vm_destroy</code> + async RCU grace period; whole-grant reclaim on <code>KLET_KILL</code></td></tr>
-<tr><td>Tenant <code>#PF</code> / user trap</td><td>VMA callback or POSIX signal drain</td><td>Direct <code>on_exception</code> entry on hot user <code>#PF</code>; deferred <code>on_resume</code> on cold traps</td></tr>
+<tr><td style="text-align: left"><strong>Layer 4: Callers</strong></td><td style="text-align: left">All host subsystems remain active along Paths 1–3.</td><td style="text-align: left">Drives <code>CursorMut</code> updates while tolerating concurrent host activity on Paths 1–3.</td></tr>
+<tr><td style="text-align: left"><strong>Layer 3: Virtual address space</strong></td><td style="text-align: left">Owns <code>mm_struct</code>, the top-level root <code>mm-&gt;pgd</code>, and the shared kernel high half.</td><td style="text-align: left"><strong>Design choice:</strong> edits low-half user mappings via Linux VMA helpers (Approach 1) or writes low-half entries directly (Approach 2).</td></tr>
+<tr><td style="text-align: left"><strong>Layer 2: Physical memory</strong></td><td style="text-align: left">Owns global allocation, <code>memcg</code> quotas, <code>struct page</code> metadata, and whole-grant reclamation.</td><td style="text-align: left">Subdivides the sandbox grant into tenant frames (and lower page tables when self-managed) without altering <code>struct page</code>.</td></tr>
+<tr><td style="text-align: left"><strong>Layer 1: Hardware</strong></td><td style="text-align: left">Controls <code>CR3</code> switching, interrupts, PCID/PTI setup, and direct-map cache attributes.</td><td style="text-align: left">Keeps page-table entry bits valid for Linux’s hardware configuration and coordinates TLB flushes.</td></tr>
 </tbody>
 </table>
 </div>
-<p>These six steps remove Linux’s VMA layer from <code>mm_struct</code>, which breaks Linux’s assumption that user PTEs exist only inside VMAs. Moving PTE writes into vOSTD shifts page-table locking, hardware bit encoding, and teardown ordering out of Linux. The next two sections address the host-side consequences of removing VMAs and the vOSTD-side obligations of writing PTEs in memory.</p>
-<h3 id="consequences-of-removing-vmas-from-mm_struct"><a class="header" href="#consequences-of-removing-vmas-from-mm_struct">Consequences of removing VMAs from <code>mm_struct</code></a></h3>
-<p>Linux assumes that every user-mode task registers its mapped memory in the <code>mm_struct</code> VMA tree (<code>mm_mt</code>). Deleting VMAs breaks that assumption: <strong>Linux sees an empty <code>mm_mt</code> and zero counters, while vOSTD fills user slots <code>0..255</code> with grant-backed page tables</strong>. Creating a VMA-free <code>mm_struct</code> requires no new Linux allocator: <code>mm_alloc()</code> already returns an <code>mm_struct</code> with an empty <code>mm_mt</code> (<code>map_count == 0</code>), and the proposed <code>vm_create</code> simply skips creating an anonymous file or attaching a <code>VM_PFNMAP</code> VMA:</p>
-<p><em>Simplified from <code>prototype/linux/patches/0001-carrier-hooks.patch</code>: <code>kernelet_mm_alloc</code> and <code>mm_alloc</code>.</em></p>
-<pre><code class="language-c">// kernel/fork.c: allocate a fresh `mm_struct` with an empty VMA tree (`mm_mt`).
-struct mm_struct *kernelet_mm_alloc(struct task_struct *owner)
-{
-    struct mm_struct *mm = mm_alloc();   // Allocates `mm_struct` + `mm-&gt;pgd`; `map_count == 0`
-    if (!mm)
-        return NULL;
-#ifdef CONFIG_MEMCG
-    WRITE_ONCE(mm-&gt;owner, owner);        // Charge memcg accounting to the sandbox creator
-#endif
-    lru_gen_add_mm(mm);                  // Enroll once in MGLRU (empty `mm_mt` skips scans)
-    return mm;
-}
-
-// Proposed endovisor `vm_create`: stop right after `kernelet_mm_alloc()` (no file, no VMA).
-mm = kernelet_mm_alloc(inst-&gt;owner);
-set_mask_bits(&amp;mm-&gt;flags, MMF_DUMPABLE_MASK, SUID_DUMP_DISABLE);
-return __pa(mm-&gt;pgd);                    // `mm-&gt;mm_mt` stays empty; vOSTD writes `pgd[0..255]`
-</code></pre>
-<div class="background">
-<p><strong>Linux: how normal memory paths find user pages.</strong> Linux’s standard memory management locates user pages in two ways. Top-down paths, such as <code>/proc/&lt;pid&gt;/maps</code> and <code>ptrace</code>, search the VMA tree (<code>mm_mt</code>) by virtual address. When <code>mm_mt</code> is empty, they stop without reading hardware PTEs. Bottom-up paths, such as swapping and memory reclaim, pick physical pages from Linux’s LRU lists and follow reverse mappings (<code>rmap</code>) back to processes. Because grant frames sit outside Linux’s LRU lists and have no <code>rmap</code>, those paths never touch them. At exit, Linux’s counter check (<code>check_mm()</code>) also passes because Linux’s counters stay zero.</p>
-</div>
-
-<p>Outside those standard paths, removing VMAs leaves three host mechanisms that need explicit handling, plus host constraints and operational side effects. The subsections below cover each area in turn.</p>
-<h4 id="user-page-fault-and-exception-delivery"><a class="header" href="#user-page-fault-and-exception-delivery">User page-fault and exception delivery</a></h4>
-<p>Running tenant programs trigger normal page faults (<code>#PF</code>), such as demand-paging faults and copy-on-write faults. Because the kernel proper owns user memory policy, those faults must reach it. Every user-address <code>#PF</code> enters Linux’s <code>do_user_addr_fault()</code>, which looks up the address in <code>mm_mt</code>. With an empty <code>mm_mt</code>, that lookup fails on every fault, so <strong>Linux treats every normal page fault as an invalid access and queues a fatal <code>SIGSEGV</code></strong>.</p>
-<div class="background">
-<p><strong>Linux: trap context and <code>TIF_NOTIFY_RESUME</code>.</strong> On x86-64, <code>do_user_addr_fault()</code> re-enables hardware interrupts (<code>local_irq_enable()</code>) before VMA lookup on the normal thread context, so it can sleep like a system call. Other trap handlers (<code>do_kern_addr_fault()</code> and <code>do_error_trap()</code>) keep interrupts disabled or run on an Interrupt Stack Table (IST), where sleeping is illegal. Setting <code>TIF_NOTIFY_RESUME</code> defers work to Linux’s return-to-user loop (<code>exit_to_user_mode_loop()</code>), which runs in a normal, sleepable context.</p>
-</div>
-
-<p>We hook <code>on_exception(regs, trapnr, error_code, addr)</code> before VMA lookup in <code>do_user_addr_fault()</code>, and reuse it on the other forwarded user traps. Delivery follows two clean flows:</p>
-<ul>
-<li><strong>Hot path (user-address <code>#PF</code> in <code>do_user_addr_fault()</code>).</strong> After <code>local_irq_enable()</code> and <strong>before <code>lock_vma_under_rcu()</code></strong>, <code>on_exception</code> <strong>calls <code>klet_enter()</code> directly</strong> (just like <code>on_syscall</code>), lets the kernel proper resolve the fault, writes the next tenant registers into <code>regs</code>, and returns <code>true</code> so Linux skips the empty <code>mm_mt</code> and returns straight to user mode.</li>
-<li><strong>Cold path (kernel-address <code>#PF</code> and other user traps).</strong> For <code>do_kern_addr_fault()</code> and user traps in <code>traps.c</code> (<code>#GP</code>, <code>#UD</code>, <code>#DB</code>, etc.), interrupts are off or the CPU is on an IST, so <code>on_exception</code> <strong>only saves the trap and sets <code>TIF_NOTIFY_RESUME</code></strong>. Once Linux closes the trap frame, <strong><code>on_resume</code> runs in a sleepable context</strong> and enters vOSTD via <code>klet_enter()</code>.</li>
-</ul>
-<p><em>Proposed hook in <code>arch/x86/mm/fault.c</code> (<code>prototype/linux/patches/0001-carrier-hooks.patch</code>):</em></p>
-<pre><code class="language-c">// arch/x86/mm/fault.c: lower-half user-address page faults (hot path)
-static void do_user_addr_fault(struct pt_regs *regs,
-                               unsigned long error_code,
-                               unsigned long address)
-{
-    // Linux hardware checks and `local_irq_enable()` run first.
-
-    // Intercept user-mode `#PF` BEFORE VMA lookup on the empty `mm_mt`:
-    if (user_mode(regs) &amp;&amp; current-&gt;carrier_hooks &amp;&amp;
-        current-&gt;carrier_hooks-&gt;on_exception(regs, X86_TRAP_PF,
-                                             error_code, address))
-        return;   // Calls `klet_enter()` directly, updates `regs`, skips `mm_mt`
-
-    vma = lock_vma_under_rcu(mm, address); // Skipped for carriers; would fail and send `SIGSEGV`
-    ...
-}
-</code></pre>
-<p><strong>Forwarding boundary.</strong> <code>on_exception</code> intercepts only <strong>user-mode</strong> traps (<code>user_mode(regs)</code>) across the 11 vectors Asterinas handles (<code>#PF</code> plus <code>#DE</code>, <code>#DB</code>, <code>#BP</code>, <code>#OF</code>, <code>#UD</code>, <code>#SS</code>, <code>#GP</code>, <code>#MF</code>, <code>#XM</code>, <code>#AC</code>), always after Linux’s own host safety checks (such as KASLR error-code sanitization in <code>do_kern_addr_fault()</code> and split-lock / bus-lock checks, and before host UMIP/IOPL emulation on <code>#GP</code>). Host and unsupported traps (<code>#NM</code>, <code>#DF</code>, <code>#MC</code>, NMI, etc.) stay in Linux, and kernel-mode faults stay on Linux’s exception tables (except validated user-copy <code>#PF</code> fixups handled by <code>on_kernel_fault</code> in <a href="#direct-user-copies-via-validated-image-exception-tables">Direct user copies via validated image exception tables</a>).</p>
-<h4 id="paths-that-walk-page-tables-without-vmas"><a class="header" href="#paths-that-walk-page-tables-without-vmas">Paths that walk page tables without VMAs</a></h4>
-<p>Removing VMAs from <code>mm_struct</code> stops every Linux path that <strong>modifies</strong> user page tables: in Linux, VMAs are the authoritative metadata for user mappings, so fault handling, reclaim, <code>khugepaged</code>, <code>mprotect</code>/<code>munmap</code>, and even <code>exit_mmap()</code> all look up a VMA in <code>mm_mt</code> before changing any user-space PTE. However, a few Linux paths skip <code>mm_mt</code> and walk <code>mm-&gt;pgd</code> directly. <strong>Because they never consult VMAs, these paths are read-only on user page tables</strong>, yet they share no synchronization with vOSTD’s writes or page-table teardowns. <strong>vOSTD must therefore keep its user page tables safe for concurrent read-only walks that bypass VMAs.</strong></p>
-<div class="background">
-<p><strong>Linux: page-table walks that bypass VMAs.</strong> Linux uses get user pages (GUP) when kernel code needs the <code>struct page</code> behind a user virtual address, for example to pin a user buffer for I/O. Ordinary GUP takes <code>mmap_lock</code>, finds the VMA in <code>mm_mt</code>, and checks its permissions before it walks the page table. Three paths skip part of this procedure:</p>
-<ul>
-<li><strong>Fast GUP (<code>gup_fast</code>).</strong> Taking <code>mmap_lock</code> for every pin causes lock contention on hot paths such as <code>O_DIRECT</code> I/O and shared <code>futex</code> keys. <code>gup_fast</code> disables interrupts, walks <code>current-&gt;mm-&gt;pgd</code> without <code>mmap_lock</code> or VMAs, and takes a reference on the <code>struct page</code> of each ordinary leaf. If the walk stops at any entry, callers that allow it fall back to ordinary GUP. Fast-only callers fail instead.</li>
-<li><strong><code>perf</code> physical-address sampling.</strong> <code>perf_virt_to_phys()</code> runs inside a non-maskable interrupt (NMI). The NMI can interrupt a holder of <code>mmap_lock</code> and cannot sleep. It therefore uses the fast-only variant <code>get_user_page_fast_only()</code>, reads the physical address, and drops the reference with <code>put_page()</code>.</li>
-<li><strong>Page-table dumps (<code>ptdump</code>).</strong> The x86 debugfs files <code>current_kernel</code> and <code>current_user</code> walk the page table of <code>current-&gt;mm</code> with <code>walk_page_range_novma()</code>. This walk holds <code>mmap_lock</code> but never consults VMAs.</li>
-</ul>
-</div>
-
-<p><strong>During normal operation, <code>perf</code> NMI sampling (<code>perf_virt_to_phys()</code> via <code>gup_fast</code>, and <code>perf_get_page_size()</code>) is the only VMA-less walker that reaches vOSTD’s page tables.</strong> Syscall-driven <code>gup_fast</code> (<code>O_DIRECT</code>, <code>futex</code>) and <code>ptdump</code> never run on tenant addresses because tenant syscalls go through <code>on_syscall</code> and carriers never read debugfs; <code>dump_pagetable()</code> runs only during a kernel oops. Disabling <code>perf</code> on carriers is not viable—it is a standard host profiling facility that cannot be blocked from user space without intrusively patching Linux, and future Linux releases may introduce other VMA-less read-only walkers. <strong>Rather than blocking individual callers, vOSTD upholds concurrent read-only safety across all of its user page tables.</strong></p>
-<p>Unprotected concurrent read-only walks create <strong>two hazards</strong>, which vOSTD prevents with two rules:</p>
-<ol>
-<li><strong>Leaf PTEs (<code>struct page</code> lookup):</strong> <code>perf_virt_to_phys()</code> may treat a tenant leaf as Linux-managed memory, mutating <code>struct page</code> reference counts or crashing in an NMI on unbacked device memory (<strong>Rule 1</strong>).</li>
-<li><strong>Intermediate tables (L1 to L3 use-after-free):</strong> freeing and reusing a lower page-table page while a walker traverses it causes the walker to read unrelated bytes as PTEs, risking an NMI crash or a tenant-forged leaf (<strong>Rule 2</strong>).</li>
-</ol>
-<div class="background">
-<p><strong>Linux: software PTE bits and <code>_PAGE_SPECIAL</code>.</strong> On x86-64, the MMU ignores several PTE bits, so the OS can store its own information there. Linux names five of them <code>_PAGE_BIT_SOFTW1</code> to <code>_PAGE_BIT_SOFTW5</code> (bits 9, 10, 11, 57, and 58) and uses bit 9 as <code>_PAGE_SPECIAL</code>. This bit marks a leaf through which Linux must not reach a <code>struct page</code>. Linux sets it on <code>VM_PFNMAP</code> mappings that <code>remap_pfn_range()</code> and <code>vmf_insert_pfn()</code> create, and on mappings of the shared zero page. Code that turns a PTE into a <code>struct page</code>, such as <code>vm_normal_page()</code> and <code>gup_fast</code>, treats a special leaf as having none and never touches a reference count.</p>
-</div>
-
-<p><strong>Rule 1: mark every leaf PTE as special.</strong> In the accepted design, <code>vmf_insert_pfn_prot()</code> sets <code>_PAGE_SPECIAL</code> on every tenant leaf; since vOSTD now writes leaves directly, it must set the bit itself. Without it, <strong><code>perf_virt_to_phys()</code> treats a tenant frame as ordinary Linux memory and looks up its <code>struct page</code></strong>: for a grant frame, it takes and drops a reference on memory that Asterinas manages (whose outcome depends on how the endovisor allocated the grant), and if a later version maps device memory without a <code>struct page</code> through <code>MappedIoMem</code>, the lookup can fault inside an NMI and crash the host. vOSTD encodes each leaf so that <code>gup_fast_pte_range()</code> exits before reaching <code>struct page</code>:</p>
-<p><em>Selected lines from Linux v6.12 <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/gup.c#L2887"><code>mm/gup.c</code></a>:</em></p>
-<pre><code class="language-c">// mm/gup.c: gup_fast_pte_range() reads each leaf with interrupts disabled and no VMA.
-pte_t pte = ptep_get_lockless(ptep);
-
-if (pte_protnone(pte))
-    goto pte_unmap;
-if (!pte_access_permitted(pte, flags &amp; FOLL_WRITE))
-    goto pte_unmap;
-if (pte_devmap(pte)) {                        // Bit 57 (`_PAGE_DEVMAP`) is tested first.
-    ...
-} else if (pte_special(pte))                  // Bit 9 (`_PAGE_SPECIAL`) exits here.
-    goto pte_unmap;
-
-VM_BUG_ON(!pfn_valid(pte_pfn(pte)));
-page = pte_page(pte);                         // Finds the `struct page`.
-folio = try_grab_folio_fast(page, 1, flags);  // Takes a reference on it.
-</code></pre>
-<p>Every leaf PTE that vOSTD writes therefore <strong>sets bit 9 and clears bit 57</strong>. Bit 9 sends the walk to <code>pte_unmap</code> before <code>pte_page()</code>, so <code>perf_virt_to_phys()</code> gets no page and records physical address 0. Bit 57 must stay clear because <code>gup_fast</code> tests <code>pte_devmap()</code> first and reaches <code>pte_special()</code> only in the <code>else</code> branch.</p>
-<p><strong>Rule 2: keep lower tables until teardown.</strong> Unlike tenant data frames (which <code>perf</code> never reads because Rule 1 stops it at the leaf), a <code>perf</code> walker must read L1 to L3 page-table pages on its way down from <code>mm-&gt;pgd</code>. If <code>unmap</code> freed an empty table page right away, the grant could reuse it for tenant data while an in-flight <code>perf</code> walker is still reading it. <strong>The walker would then treat arbitrary bytes as PTEs</strong>, risking an NMI crash on the host or a tenant-forged leaf without <code>_PAGE_SPECIAL</code>.</p>
-<p>Because <code>perf</code> walks without locks, safely freeing a table page means waiting until every in-flight walk across all CPUs finishes (a host RCU grace period). Doing that on every <code>unmap</code> is impractical: <code>unmap</code> cannot sleep, and deferring individual tables adds tracking overhead. <strong>vOSTD therefore keeps all L1 to L3 tables attached while the address space lives</strong> (<code>UserPtConfig::CAN_PRUNE_SUBTREE = false</code>). <code>unmap</code> zeroes leaf PTEs (<code>PRESENT = 0</code>, so walkers exit safely) and frees tenant data frames immediately, leaving empty tables for later <code>map</code> calls to reuse. Only when the entire address space is destroyed does vOSTD clear root slots <code>0..255</code> and return all lower tables to the grant together after one barrier (<a href="#address-space-teardown-without-vmas">Address-space teardown without VMAs</a>).</p>
-<p>Keeping empty tables costs a small amount of <strong>grant memory</strong>: about <strong>0.2%</strong> of peak contiguous mappings (4 KiB per 2 MiB; 2,056 KiB for a 1 GiB peak), or 4 KiB per distinct 2 MiB range in sparse mappings (at least 4,000 KiB for 1,000 ranges). Because all tables come from the sandbox’s own grant, a tenant cannot consume host memory.</p>
-<h4 id="address-space-teardown-without-vmas"><a class="header" href="#address-space-teardown-without-vmas">Address-space teardown without VMAs</a></h4>
-<p>Linux tears down an address space in <code>exit_mmap()</code>. <code>mmput()</code> calls it through <code>__mmput()</code> when the last user drops its reference (<code>mm_users == 0</code>). For a kernelet address space, the endovisor drops its reference in <code>vm_destroy</code> or during <code>KLET_KILL</code>. Normally, <code>exit_mmap()</code> does three things: it unmaps user pages (<code>unmap_vmas()</code>), unlinks and frees the page tables (<code>free_pgtables()</code>), and flushes the TLBs before it frees the gathered pages and tables (<code>tlb_finish_mmu()</code>). All three steps start from VMAs. <strong>With zero VMAs, <code>exit_mmap()</code> skips them:</strong></p>
-<p><em>Selected lines from Linux v6.12 <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/mmap.c#L1910"><code>mm/mmap.c</code></a>:</em></p>
-<pre><code class="language-c">// `mm/mmap.c`: `exit_mmap()` skips user teardown when zero VMAs exist.
+<p>The rest of this proposal audits Approach 2 for <strong>4-level paging with 4 KiB leaf mappings</strong> on Linux 6.12 (<code>x86_64</code>).</p>
+<h3 id="static-audit-mapping-linuxs-three-access-paths"><a class="header" href="#static-audit-mapping-linuxs-three-access-paths">Static audit: mapping Linux’s three access paths</a></h3>
+<p>Before choosing a Layer 3 design, static call-graph and source audits on Linux 6.12 (<code>x86_64</code>) map the concrete kernel entry points behind Paths 1–3 and show what keeping or removing VMAs actually blocks.</p>
+<h4 id="path-1-vma-gated-paths-mm-mm_mt"><a class="header" href="#path-1-vma-gated-paths-mm-mm_mt">Path 1: VMA-gated paths (<code>mm-&gt;mm_mt</code>)</a></h4>
+<p>Across the entire kernel, <code>84</code> distinct functions access <code>mm-&gt;pgd</code>. Excluding <code>45</code> functions limited to kernel high-half synchronization, <code>init_mm</code>, EFI, <code>CR3</code> loads, top-level <code>pgd</code> lifecycle, or per-process <code>LDT</code>, plus <code>1</code> <a href="https://elixir.bootlin.com/linux/v6.12/source/drivers/iommu/iommu-sva.c#L27"><code>iommu-sva</code></a> path and <code>13</code> driver callbacks that remain unreachable while carrier <code>mm</code>s bind no external devices, only <code>38</code> functions reach low-half user page tables.</p>
+<p>Of those <code>38</code> functions, <code>35</code> are VMA-gated (<code>exit_mmap()</code>, <code>dup_mmap()</code>, <code>mprotect</code>, <code>/proc/&lt;pid&gt;/smaps</code>, <code>ptrace</code>, and peers): they query <code>mm-&gt;mm_mt</code> first and return immediately when no VMA covers the address. Leaving <code>mm-&gt;mm_mt</code> empty also keeps file and anonymous reverse maps empty and silences <code>KSM</code> and multi-gen LRU (with one verified Linux 6.12 kernel bug in <code>migrate_to_node()</code>, analyzed in <strong>A1</strong>).</p>
+<p>Conversely, once <em>any</em> VMA exists, <code>449</code> core functions across <code>79</code> files read <code>vm_area_struct</code> directly without a single central gate. Even with <code>VM_PFNMAP</code>, several <code>/proc</code> and migration paths still traverse page tables under internal PTE locks (<code>ptl</code>), and <code>exit_mmap()</code> frees page tables before invoking <code>vm_ops-&gt;close()</code>.</p>
+<p><em>Simplified from Linux v6.12 <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/mmap.c#L1910"><code>mm/mmap.c</code></a>, <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L1795"><code>mm/memory.c</code></a>, and <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/gup.c#L3302"><code>mm/gup.c</code></a>: <code>exit_mmap</code>, <code>unmap_page_range</code>, and <code>gup_fast_pgd_range</code>.</em></p>
+<pre><code class="language-c">// Path 1 (VMA-gated): `exit_mmap()` checks `mm_mt` before descending into low-half tables.
 vma = vma_next(&amp;vmi);
-if (!vma || unlikely(xa_is_zero(vma))) {
-    mmap_read_unlock(mm);
-    mmap_write_lock(mm);
-    goto destroy;                       // Zero VMAs: jumps past all three steps.
-}
+if (!vma)
+	goto destroy;
 ...
-unmap_vmas(&amp;tlb, ...);                  // Skipped: leaf PTEs stay in place.
-...
-free_pgtables(&amp;tlb, ...);               // Skipped: `pgd[0..255]` still points at L3 tables.
-tlb_finish_mmu(&amp;tlb);                   // Skipped: no TLB flush and no deferred table free.
+pgd = pgd_offset(vma-&gt;vm_mm, addr); // reached only with a non-NULL `vma`
+
+// Path 2 (VMA-bypassing): `gup_fast_pgd_range()` reads `mm-&gt;pgd` directly with IRQs off and no `vma`.
+pgdp = pgd_offset(current-&gt;mm, addr);
+pgd_t pgd = READ_ONCE(*pgdp);
 </code></pre>
-<p>Skipping <code>free_pgtables()</code> is necessary because <strong>Linux must never free grant-backed tables into its own page allocator</strong>. However, skipping <code>free_pgtables()</code> and <code>tlb_finish_mmu()</code> leaves vOSTD’s lower tables (L1 to L3) and any remaining tenant frames unfreed. Moreover, <code>mm_struct</code> is reference-counted in Linux, so a lazy-TLB CPU, a <code>/proc</code> reader, or asynchronous <code>mmput_async()</code> can keep it alive past <code>vm_destroy</code> or sandbox exit. Before vOSTD returns those table pages to the grant, four safety steps must therefore finish:</p>
-<ol>
-<li><strong>Clear <code>pgd[0..255]</code> (and the PTI user root).</strong> Stop any new hardware or software walk from reaching the old L3 grant tables, even while <code>mm_struct</code> stays loaded in a lazy-TLB CPU’s <code>CR3</code> (where Linux leaves the old <code>CR3</code> intact while running a kernel thread).</li>
-<li><strong>Flush CPU page-table caches (<code>freed_tables = true</code>).</strong> x86 CPUs cache intermediate L4 to L2 pointers and can follow them speculatively even after <code>pgd[0..255]</code> is zeroed. Normal TLB flushes skip lazy-TLB CPUs; passing <code>freed_tables = true</code> to <code>flush_tlb_mm_range()</code> clears those caches everywhere and switches lazy CPUs back to <code>init_mm</code>.</li>
-<li><strong>Wait for one host RCU grace period.</strong> Zeroing <code>pgd[0..255]</code> only stops new walks; a lockless <code>perf</code> or <code>gup_fast</code> walker that already entered L3 to L1 may still be mid-walk. On VMs such as KVM, a TLB flush skips sending an IPI to a paused vCPU, so waiting for one host RCU grace period is the only way to guarantee every in-flight walker has exited before reusing the table pages.</li>
-<li><strong>Clear <code>mm-&gt;owner</code> before that grace period.</strong> Each <code>mm_struct</code> points <code>mm-&gt;owner</code> at the sandbox creator’s <code>task_struct</code> (<code>inst-&gt;owner</code>) for memcg accounting, and Linux reads it under RCU (<code>get_mem_cgroup_from_mm()</code>). Setting <code>mm-&gt;owner = NULL</code> before the same grace period ensures memcg never dereferences <code>inst-&gt;owner</code> after sandbox exit drops it with <code>put_task_struct()</code>.</li>
-</ol>
-<p><strong>Why teardown uses an asynchronous ticket (<code>seq</code> / <code>rcu_done_seq</code>) instead of <code>synchronize_rcu()</code>.</strong> Normal <code>VmSpace::drop</code> can run in a non-sleeping context (for example, inside <code>VmSpace::activate()</code> right after switching <code>CR3</code> away from the previous space), so <code>vm_destroy()</code> cannot block waiting for a host RCU grace period. Instead, <code>vm_destroy()</code> runs steps 1–4 immediately, schedules <code>call_rcu()</code>, and returns a monotonic ticket <code>seq</code>, allowing <code>VmSpace::drop</code> to queue the detached L3 roots and return at once. Once the grace period ends, <code>klet_space_rcu_cb()</code> drops the <code>mm</code> reference via <code>mmput_async()</code> and advances a shared <code>rcu_done_seq</code> in ticket order (guarding against out-of-order per-CPU RCU callbacks). On a subsequent <code>VmSpace</code> operation, whenever vOSTD observes <code>rcu_done_seq &gt;= seq</code>, it safely returns the queued L3–L1 tables and remaining frames to the grant without sleeping:</p>
-<pre class="mermaid">sequenceDiagram
-    participant VO as vOSTD
-    participant SH as shared rcu_done_seq
-    participant EN as endovisor
-    participant LN as Linux RCU and mm
-
-    Note over VO,LN: Phase 1 - VmSpace drop (non-sleeping, returns immediately)
-    VO-&gt;&gt;VO: detach_user_pgd_roots() saves L3 roots and zeroes 0..255 on PTI roots
-    VO-&gt;&gt;EN: vm_destroy(root_paddr)
-    EN-&gt;&gt;EN: 1. hash_del_rcu() + 2. klet_zero_user_pgd() (defensive)
-    EN-&gt;&gt;LN: 3. flush_tlb_mm_range(freed_tables = true)
-    EN-&gt;&gt;EN: 4a. Clear mm-&gt;owner, assign seq, enqueue on pending_rcu_list
-    EN-&gt;&gt;LN: 4b. call_rcu(klet_space_rcu_cb)
-    EN--&gt;&gt;VO: Return seq
-    VO-&gt;&gt;VO: Push (seq, L3 roots) to pending_reclaim and return from drop
-
-    Note over EN,LN: Phase 2 - Later, after host RCU grace period (perf and mm-&gt;owner readers exit)
-    LN-&gt;&gt;EN: klet_space_rcu_cb() in RCU softirq
-    EN-&gt;&gt;LN: mmput_async(mm) (async work frees mm and top-level PGD once refs hit 0)
-    EN-&gt;&gt;SH: Store-Release rcu_done_seq in contiguous head order
-
-    Note over VO,SH: Phase 3 - Later, on a subsequent VmSpace operation (drain_ready)
-    SH--&gt;&gt;VO: Load-Acquire rcu_done_seq
-    VO-&gt;&gt;VO: Pop nodes with seq &lt;= rcu_done_seq, return L3-L1 tables and frames to grant
-</pre>
-
-<p><em>Proposed non-sleeping teardown barrier for <code>prototype/linux/endovisor/space.c</code>:</em></p>
-<pre><code class="language-c">// Invoked from RCU softirq after all lockless walkers (`perf`/`gup_fast`) and `mm-&gt;owner` readers exit.
-static void klet_space_rcu_cb(struct rcu_head *rcu)
-{
-    struct klet_space *sp = container_of(rcu, struct klet_space, rcu);
-    struct klet_inst *inst = sp-&gt;inst;
-
-    mmput_async(sp-&gt;mm); // Drops the last shell ref without sleeping (defers `exit_mmap()` if 0).
-    spin_lock_bh(&amp;inst-&gt;rcu_lock);
-    sp-&gt;rcu_done = true;
-    // Advance `rcu_done_seq` only across contiguous head completions (guards out-of-order per-CPU RCU callbacks).
-    while (!list_empty(&amp;inst-&gt;pending_rcu_list)) {
-        struct klet_space *head = list_first_entry(&amp;inst-&gt;pending_rcu_list, struct klet_space, rcu_node);
-        if (!head-&gt;rcu_done)
-            break;
-        list_del(&amp;head-&gt;rcu_node);
-        smp_store_release(&amp;inst-&gt;shared-&gt;rcu_done_seq, head-&gt;seq);
-        kfree(head);
-    }
-    spin_unlock_bh(&amp;inst-&gt;rcu_lock);
-}
-
-// Non-sleeping `vm_destroy`: runs steps 1-4 and returns a monotonic sequence number `seq`.
-static u64 klet_do_vm_destroy(struct klet_inst *inst, struct klet_space *sp)
-{
-    struct mm_struct *mm = sp-&gt;mm;
-
-    // 1. Unlink `sp` from the RCU hash table before `mm` can ever be recycled (preventing `root_paddr` ABA).
-    hash_del_rcu(&amp;sp-&gt;hnode);
-
-    // 2. Zero user slots `0..255` in `mm-&gt;pgd` (and `root_paddr | PAGE_SIZE` under PTI), without reading L1-L3.
-    klet_zero_user_pgd(mm);
-    smp_mb(); // Order cleared PGD slots before `flush_tlb_mm_range()` reads `mm_cpumask(mm)`.
-
-    // 3. Flush paging-structure caches and switch lazy-TLB CPUs to `init_mm`.
-    flush_tlb_mm_range(mm, 0, TLB_FLUSH_ALL, 0, true); // `freed_tables = true`
-
-    // 4. Clear `mm-&gt;owner` and hand the grace-period wait + `mmput_async()` to `call_rcu()`.
-#ifdef CONFIG_MEMCG
-    WRITE_ONCE(mm-&gt;owner, NULL);
-#endif
-    spin_lock_bh(&amp;inst-&gt;rcu_lock);
-    sp-&gt;seq = ++inst-&gt;rcu_next_seq;
-    list_add_tail(&amp;sp-&gt;rcu_node, &amp;inst-&gt;pending_rcu_list);
-    spin_unlock_bh(&amp;inst-&gt;rcu_lock);
-    call_rcu(&amp;sp-&gt;rcu, klet_space_rcu_cb);
-    return sp-&gt;seq;
-}
-</code></pre>
-<p>When <code>mm_count</code> later reaches zero, <code>__mmdrop()</code> frees <code>mm-&gt;pgd</code> and <code>mm_struct</code> cleanly: <strong>x86-64 <code>pgd_free()</code> releases only the top-level page without walking slots <code>0..255</code></strong>, and <code>check_mm()</code> sees zero <code>rss_stat</code> and <code>pgtables_bytes</code> counters.</p>
-<p>Actual grant reclamation follows two paths after this barrier:</p>
+<h4 id="path-2-vma-bypassing-mm-pgd-walks-and-cr3-paths"><a class="header" href="#path-2-vma-bypassing-mm-pgd-walks-and-cr3-paths">Path 2: VMA-bypassing <code>mm-&gt;pgd</code> walks and <code>CR3</code> paths</a></h4>
+<p>Even with <code>0</code> VMAs, two groups of host paths still reach Layer 3 page tables or user addresses:</p>
 <ul>
-<li><strong>Normal <code>VmSpace</code> drop.</strong> Because vOSTD (<code>VmSpace::activate()</code>) already switches <code>CR3</code> away before dropping the previous <code>Arc&lt;VmSpace&gt;</code>, no active carrier holds <code>mm</code> when <code>VmSpace::drop</code> runs. vOSTD snapshots non-zero L3 root addresses into <code>[Paddr; 256]</code>, zeroes slots <code>0..255</code> on both PTI roots, and calls non-sleeping <code>vm_destroy()</code> to run steps 1 to 4 and obtain <code>seq</code>. vOSTD drops the saved L3 subtrees (returning L1 to L3 tables and remaining <code>UFrame</code>s to the grant) without sleeping once <code>rcu_done_seq &gt;= seq</code>.</li>
-<li><strong>Forced <code>KLET_KILL</code>.</strong> Because a killed kernelet runs no <code>Drop</code> handlers and may leave corrupted lower tables, the endovisor first stops all carriers. It runs steps 1 to 3 and clears <code>mm-&gt;owner</code> on every live space without reading L1 to L3 tables, waits for <code>synchronize_rcu()</code> plus <code>rcu_barrier()</code> (draining any already-scheduled <code>call_rcu()</code> callbacks before freeing <code>inst</code> and its shared page), calls <code>mmput()</code> on every remaining live space, and calls <code>put_task_struct(inst-&gt;owner)</code>. Once active I/O leases (<a href="#2026-11-08-typedio">TypedIO</a>) drain, the endovisor reclaims whole grant segments without parsing lower tables.</li>
+<li><strong>VMA-bypassing <code>mm-&gt;pgd</code> walkers (<code>3</code> core functions):</strong> <code>gup_fast</code> (including <code>perf_virt_to_phys()</code>), <code>perf_get_pgtable_size()</code> (IRQ/NMI context), and <code>ptdump</code> (root debugfs inspection of <code>current-&gt;mm</code>).</li>
+<li><strong><code>CR3</code>-driven hardware and diagnostic paths:</strong> Remote kernel threads holding an old <code>CR3</code> (<code>lazy-TLB</code>, which must be evicted before reclaiming lower tables), read-only crash diagnostics (<code>dump_pagetable()</code>, <code>show_fault_oops()</code>, <code>SEV-SNP</code> dump), and host user-memory accesses via carrier thread hooks, async <code>perf</code> sampling, or hardware exception fixups (bounded by <strong>C2</strong>).</li>
 </ul>
-<h4 id="host-constraints-and-operational-side-effects"><a class="header" href="#host-constraints-and-operational-side-effects">Host constraints and operational side effects</a></h4>
-<p>Future endovisor changes and Linux upgrades must keep three host-side invariants (normal carriers already satisfy all three because they never call Linux memory-mapping syscalls):</p>
+<p>On <code>!xen_pv_domain()</code> hosts, global <code>pgd_list</code> walks synchronize only the kernel high half (<code>0</code> low-half touches).</p>
+<h4 id="path-3-direct-pfn--struct-page-scanners-layer-2"><a class="header" href="#path-3-direct-pfn--struct-page-scanners-layer-2">Path 3: Direct PFN / <code>struct page</code> scanners (Layer 2)</a></h4>
+<p>Independently of <code>struct mm_struct</code>, <code>12</code> classes of Layer 2 scanners walk physical frame numbers and <code>struct page</code> metadata directly (compaction, pageblock isolation/CMA, memory hotplug, <code>memory_failure</code>/MCE, <code>/proc/kpage*</code>, <code>split_huge_pages_all</code>, and peers; governed by <strong>C3</strong>).</p>
+<p>Taken together, Paths 2 and 3 define the shared baseline invariants required under any direct-write design (<strong>C1–C3</strong>), while Path 1’s sharp divide (<code>0</code> VMAs silencing VMA-gated walkers vs. a single VMA exposing <code>449</code> readers) drives the split between two Layer 3 candidates.</p>
+<h3 id="approach-2s-two-layer-3-candidates"><a class="header" href="#approach-2s-two-layer-3-candidates">Approach 2’s two Layer 3 candidates</a></h3>
+<p>Because Approach 2 avoids sleepable <code>mmap_write_lock</code> by keeping <code>mm-&gt;mm_mt</code> static after setup, two clean designs exist for Layer 3 lower tables (calling Linux’s <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L446"><code>__pte_alloc()</code></a> on an empty VMA tree would bring sleepable outside-grant allocation without gaining <code>exit_mmap()</code> cleanup):</p>
 <ul>
-<li><strong>Keep zero Linux VMAs.</strong> Never attach a VMA to a kernelet <code>mm_struct</code>. <strong>Even one VMA disables the zero-VMA fast exit in <code>exit_mmap()</code></strong>, causing <code>free_pgtables()</code> to free grant-backed L1–L3 tables into Linux’s page allocator, and also opens vOSTD’s tables to VMA-driven paths (<code>ptrace</code>, <code>khugepaged</code>, KSM, MGLRU).</li>
-<li><strong>Let only vOSTD write user page tables (<code>0..255</code>).</strong> While the space is alive, Linux may touch only kernel slots <code>256..511</code> (for example via <code>sync_global_pgds_l4()</code>). Host writes to <code>0..255</code> or L1–L3 would race with vOSTD or insert Linux-allocated tables that vOSTD would misread as grant frames; the endovisor clears <code>0..255</code> only inside the teardown barrier.</li>
-<li><strong>Attach no <code>mmu_notifier</code> clients.</strong> Do not register secondary MMUs (such as KVM or IOMMU SVA) on a kernelet <code>mm_struct</code>. Because vOSTD edits PTEs directly without Linux, <code>mmu_notifier</code> invalidation callbacks never fire, leaving stale translations in any secondary MMU.</li>
+<li><strong>Candidate 2A (empty VMA tree + grant-owned lower tables):</strong> <code>mm-&gt;mm_mt</code> stays permanently empty (<code>0</code> VMAs), while <code>vOSTD</code> allocates lower 4 KiB <code>PUD</code>/<code>PMD</code>/<code>PTE</code> tables from the sandbox grant and writes leaf <code>PTE</code>s directly.</li>
+<li><strong>Candidate 2B (static <code>VM_PFNMAP</code> VMA + Linux-owned lower tables):</strong> <code>mm-&gt;mm_mt</code> holds one never-modified <code>VM_PFNMAP</code> placeholder VMA, Linux allocates and frees lower tables (<code>exit_mmap()</code> -&gt; <code>free_pgtables()</code>), and <code>vOSTD</code> writes leaf <code>PTE</code>s directly.</li>
 </ul>
-<p>Removing VMAs also has two benign operational side effects:</p>
+<h3 id="key-linux-612-invariants"><a class="header" href="#key-linux-612-invariants">Key Linux 6.12 invariants</a></h3>
+<div class="background">
+<p><strong>x86-64: non-leaf <code>_PAGE_DIRTY</code> and <code>PTI</code> dual roots.</strong> Hardware ignores <code>_PAGE_DIRTY</code> on non-leaf page-table entries (<code>PGD</code>/<code>PUD</code>/<code>PMD</code>), yet Linux’s <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/include/asm/pgtable.h#L1099"><code>pmd_bad()</code></a> rejects any non-leaf PMD that lacks it. Under Page Table Isolation (<code>PTI</code>), <code>mm-&gt;pgd</code> is an 8 KiB-aligned kernel/user pair (<a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/mm/pti.c#L124"><code>__pti_set_user_pgtbl()</code></a>), requiring top-level low-half updates and clears to mirror cleanly across both roots.</p>
+</div>
+
+<h4 id="common-invariants-required-by-both-candidates-c1c3"><a class="header" href="#common-invariants-required-by-both-candidates-c1c3">Common invariants required by both candidates (C1–C3)</a></h4>
 <ul>
-<li><strong>Zero host-wide OOM score (<code>oom_badness()</code>).</strong> Because RSS, swap, and Linux page-table counters stay zero, host-wide OOM scores a carrier as <code>0</code> even with a multi-GiB grant. Grants are allocated with <code>GFP_KERNEL_ACCOUNT</code>, so cgroup limits still apply accurately; <strong>operators should run each sandbox in a dedicated cgroup with <code>memory.max</code></strong> (or raise <code>oom_score_adj</code>).</li>
-<li><strong>Empty host-side memory inspection.</strong> Host tools that read VMA trees (such as <code>/proc/&lt;pid&gt;/maps</code>, <code>/proc/&lt;pid&gt;/smaps</code>, and host <code>gdb</code>) see an empty user address space for carrier threads.</li>
+<li><strong>C1 (Page-table entry format, atomicity, and PTI dual roots):</strong> Present 4 KiB leaf <code>PTE</code>s must carry <code>_PAGE_SPECIAL</code>, keep Write-Back PAT attributes, respect host capability/physical-address masks (with active NX and inactive memory encryption in round 1), and clear unexpected software flags (<code>_PAGE_GLOBAL</code>, devmap, userfaultfd/soft-dirty). All leaf accesses must use aligned 64-bit atomics rather than volatile reads: permission downgrades must preserve hardware Accessed/Dirty bits via CAS and fold dirty state away from the CET shadow-stack bit, while non-zero non-present leaves must apply Linux’s L1TF PFN bit inversion below <code>MAX_PA / 2</code> (<a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/kernel/cpu/bugs.c#L2476"><code>l1tf_pfn_limit()</code></a>). Non-leaf directories must match <code>_KERNPG_TABLE</code> (including <code>_PAGE_DIRTY</code>), publish new child tables after a write barrier, and update both PTI roots consistently. For future 2 MiB / 1 GiB mappings, note that <code>pmd_special()</code>/<code>pud_special()</code> fall back to <code>false</code> when <code>CONFIG_TRANSPARENT_HUGEPAGE=n</code> (<a href="https://elixir.bootlin.com/linux/v6.12/source/include/linux/mm.h#L2690"><code>include/linux/mm.h</code></a>).</li>
+<li><strong>C2 (VMA-bypassing walkers, <code>CR3</code> gating, and TLB/RCU ordering):</strong> Under <strong>C1</strong>, <code>gup_fast</code> exits cleanly on <code>_PAGE_SPECIAL</code>, <a href="https://elixir.bootlin.com/linux/v6.12/source/kernel/events/core.c#L7700"><code>perf_get_pgtable_size()</code></a> avoids NMI infinite <code>pmd_bad()</code> retry loops, and <code>ptdump</code> does not clear valid entries. Hosts must exclude Xen PV, keep IOMMU SVA unbound, clear carrier thread hooks, route normal <code>#PF</code>s via <code>on_exception</code>, and keep extra hardware exception paths (such as UMIP/IOPL) inert. Permission downgrades and unmaps must update PTEs atomically and then invoke <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/mm/tlb.c#L995"><code>flush_tlb_mm_range()</code></a> in IRQ-enabled task context so PCID generation counters (<code>tlb_gen</code>) advance across active and PTI CPUs. Before reclaiming detached lower tables or reusing freed frames, callers must combine <code>freed_tables = true</code> (evicting remote <code>lazy-TLB</code> CPUs) with an explicit RCU/IPI barrier to wait out in-flight lockless/NMI walkers and <code>vOSTD</code> readers, because <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/kernel/kvm.c#L650"><code>kvm_flush_tlb_multi()</code></a> under <code>CONFIG_PARAVIRT=y</code> omits IPIs to preempted vCPUs.</li>
+<li><strong>C3 (Layer 2 physical frames and grant allocator integrity):</strong> Static audits identify <code>12</code> Layer 2 PFN/<code>struct page</code> paths bypassing <code>mm_struct</code> (compaction, pageblock isolation/CMA, memory hotplug, <code>memory_failure</code>/MCE, <code>/proc/kpage*</code>/<code>/proc/kcore</code>/<code>pagetypeinfo</code>, <code>page_owner</code>, <code>page_idle</code>, DAMON, debugfs <code>split_huge_pages_all</code>, hibernate, <code>kmemleak</code>, and free/page-table checks). Grants must remain unmovable (no <code>__GFP_MOVABLE</code>), leaving <code>struct page</code> metadata host-owned; only <code>3</code> runtime sites inspect <code>PGTY_table</code>, avoiding Layer 2 conflicts for Candidate 2A’s grant-backed tables. <strong>Prototype defect found:</strong> <code>prototype/linux/endovisor/sandbox.c</code> currently allocates high-order non-compound grants (<code>GFP_KERNEL_ACCOUNT</code> without <code>__GFP_COMP</code>). If <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/huge_memory.c#L3849"><code>split_huge_pages_all()</code></a> or hotplug migration takes a speculative <code>folio_try_get()</code> on the head page concurrently with <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/page_alloc.c#L4831"><code>__free_pages()</code></a>, tail pages free without uncharging <code>memcg_data</code> while <code>folio_put()</code> frees only the head page at order 0, permanently leaking <code>(1 &lt;&lt; order) - 1</code> pages of <code>memcg</code> quota and causing cross-pageblock <code>has_unmovable_pages()</code> false negatives. Using <code>__GFP_COMP</code> or <code>split_page()</code> eliminates this defect.</li>
 </ul>
-<h3 id="direct-page-table-management-in-vostd"><a class="header" href="#direct-page-table-management-in-vostd">Direct page-table management in vOSTD</a></h3>
-<p>Keeping zero Linux VMAs and keeping vOSTD as the sole runtime writer of user slots <code>0..255</code> lets vOSTD edit user page tables directly without <code>mmap_lock</code> or Linux’s per-page PTE locks. Even so, vOSTD cannot drop in bare-metal OSTD’s page-table code unchanged. <strong>Bare-metal OSTD owns the machine, whereas vOSTD shares it with Linux</strong>, which still controls four underlying pieces:</p>
-<ol>
-<li><strong>The top-level root (<code>mm-&gt;pgd</code>).</strong> Linux allocates, syncs, and frees <code>mm-&gt;pgd</code>, and host lockless walkers (<code>gup_fast</code> and <code>perf</code>) can traverse it directly.</li>
-<li><strong><code>CR3</code> switching and TLB state.</strong> Linux loads <code>CR3</code> on address-space switches and tracks which physical CPUs cache translations (<code>mm_cpumask</code> and PCID generations).</li>
-<li><strong>vCPU scheduling and preemption.</strong> Linux schedules and can preempt carrier threads at any point, and carrier context imposes non-sleeping rules on locks and switches.</li>
-<li><strong>x86-64 hardware configuration.</strong> Linux configures hardware features and safety rules such as PTI, <code>IA32_PAT</code>, reserved physical-address bits, CET, and L1TF mitigations.</li>
-</ol>
-<p>The six subsections below walk through how vOSTD adapts Asterinas’s <code>PageTable</code> to Linux’s L4 root, cross-CPU TLB flushes, direct hardware user copies, two-pass unmapping, non-sleeping switches and retirement, and Linux-compatible PTE encoding around these constraints.</p>
-<h4 id="adapting-asterinass-pagetable-to-linuxs-l4-root"><a class="header" href="#adapting-asterinass-pagetable-to-linuxs-l4-root">Adapting Asterinas’s <code>PageTable</code> to Linux’s L4 root</a></h4>
-<div class="background">
-<p><strong>Asterinas: how OSTD represents and walks page tables.</strong> OSTD keeps metadata for every 4 KiB physical page in one flat array of <code>MetaSlot</code>s, indexed by physical page number (within the grant’s frame-metadata array). A <code>MetaSlot</code> is OSTD’s counterpart of Linux’s <code>struct page</code>. Every page-table page, from the L4 root down to L1, is a <code>Frame&lt;PageTablePageMeta&gt;</code>. Its slot holds a 1-byte spin lock (<code>lock: AtomicU8</code>), the number of valid entries (<code>nr_children</code>), and a <code>stray</code> flag that marks a table detached from its parent. <code>PageTable</code> stores its root as such a frame (<code>root: Frame&lt;PageTablePageMeta&gt;</code>), and one guard type, <code>PageTableGuard { inner: FrameRef&lt;PageTablePageMeta&gt; }</code>, locks a table at any level.</p>
-<p>A <code>Cursor</code> or <code>CursorMut</code> walks down from the root through the direct map (<code>paddr_to_vaddr</code>) without taking locks. OSTD’s RCU keeps every table on the way alive until the walk ends. The cursor locks a table only where it must: a parent whose missing child it allocates, and the lowest table that covers the whole range. If that table turns out to be <code>stray</code>, the cursor retries. It then locks the covered child tables top-down and unlocks them bottom-up when it drops. To lock a table, it finds the table’s <code>MetaSlot</code> from its physical address (<code>FrameRef::borrow_paddr</code>).</p>
-</div>
-
-<div class="background">
-<p><strong>Linux: the top-level page table <code>mm-&gt;pgd</code>.</strong> Each <code>mm_struct</code> points to its top-level page table through <code>mm-&gt;pgd</code>. With four-level paging on x86-64, this table is one 4 KiB page of 512 eight-byte entries, and each entry covers 512 GiB of virtual addresses. Entries <code>0..255</code> map user space. Entries <code>256..511</code> map the kernel: <code>pgd_alloc()</code> copies them from the kernel’s reference table, <code>swapper_pg_dir</code>, and <code>sync_global_pgds()</code> copies in any top-level kernel mapping added later. On a context switch, Linux loads the physical address of <code>mm-&gt;pgd</code> into <code>CR3</code>, and the MMU starts every page walk there. The page lives as long as the <code>mm_struct</code>, and <code>pgd_free()</code> releases it in <code>__mmdrop()</code>.</p>
-</div>
-
-<p>vOSTD reuses Asterinas’s page-table code almost unchanged. Its locking protocol, its atomic PTE updates, and its rule of locking a new table before publishing it all stay the same. <strong>Only one thing differs: where the L4 table comes from.</strong> In Asterinas, the L4 table is a page like any other, with its own <code>MetaSlot</code>. In vOSTD, <strong>the L4 table is Linux’s <code>mm-&gt;pgd</code></strong>. Linux allocates it outside the grant, so <strong>it has no <code>MetaSlot</code></strong>, and the cursor cannot find a lock or a child count for it.</p>
-<p>Reading the L4 table is not affected. Linux’s direct map covers <code>mm-&gt;pgd</code> as well as the grant, so the cursor reads all four levels the same way through <code>paddr_to_vaddr()</code>. Only locking and counting need a new home for L4:</p>
+<h4 id="candidate-2a-unique-invariants-a1a3"><a class="header" href="#candidate-2a-unique-invariants-a1a3">Candidate 2A unique invariants (A1–A3)</a></h4>
 <ul>
-<li><strong><code>PageTable</code> keeps the L4 lock and count itself.</strong> Instead of a root <code>Frame</code>, it stores the physical address of <code>mm-&gt;pgd</code> (<code>root_paddr</code>), a lock for its user slots (<code>root_lock</code>), and their count (<code>root_nr_children</code>).</li>
-<li><strong><code>PageTableGuard</code> gets two forms.</strong> <code>Root</code> locks L4 through <code>root_lock</code>. <code>Lower</code> locks an L3 to L1 table through its <code>MetaSlot</code>, as in Asterinas. Every table below L4 comes from the grant, so all code from L3 down stays unchanged.</li>
+<li><strong>A1 (Empty VMA preservation, attach cleanup, IA32 ban, and <code>migrate_to_node()</code> bug):</strong> Maintain <code>0</code> VMAs from attach through exit by blocking explicit mapping/<code>clone</code>/<code>execve</code>/<code>ioctl</code> syscalls, clearing inherited <a href="https://elixir.bootlin.com/linux/v6.12/source/kernel/events/uprobes.c#L1834"><code>uprobes</code> <code>dup_xol_work()</code></a> <code>task_work</code> and CET <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/kernel/shstk.c#L194"><code>shstk_alloc_thread_stack()</code></a> state on attach, and keeping IA32 compatibility entry unreachable (its early syscall path reads <code>context.vdso</code> before sandbox hooks run). <strong>Verified Linux 6.12 kernel bug:</strong> <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/mempolicy.c#L1082"><code>migrate_to_node()</code></a> dereferences <code>find_vma(mm, 0)-&gt;vm_start</code> without a <code>NULL</code> check on multi-NUMA hosts; unpatched deployments must restrict to single-NUMA / no external migration, or apply a 1-line <code>if (!vma)</code> guard.</li>
+<li><strong>A2 (Non-sleeping <code>CursorMut</code>, <code>PROT_NONE</code>, and OOM isolation):</strong> Eliminate sleepable host allocation and locks across <code>CursorMut::{map,protect_next,unmap}</code>. <code>PROT_NONE</code> can use either an out-of-table <code>withheld</code> set with zeroed PTEs or PFN-bearing non-present PTEs with L1TF inversion (explicitly guarding any retained direct-map user copies). Because <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/oom_kill.c#L202"><code>oom_badness()</code></a> scores empty-VMA processes at <code>0</code>, deploy each sandbox inside a dedicated cgroup v2 <code>memcg</code> (<code>CONFIG_MEMCG=y</code>, <code>cgroup.memory=nokmem</code> unset) enforcing <code>memory.max</code> and <code>memory.oom.group = 1</code>.</li>
+<li><strong>A3 (Five-step teardown, <code>mm-&gt;owner</code>, and per-level NMI table pools):</strong> Because carrier death (<code>exit_mm()</code>) and external <code>/proc</code> <code>mm_users</code> pins can outlive the kernelet, retire <code>VmSpace</code> in sleeping IRQ-enabled task context across five ordered steps: (1) halt edits and carrier re-attach; (2) take <code>mmap_write_lock</code> (excluding <code>ptdump</code>) and clear low-half roots across both PTI tables; (3) flush TLBs with <code>freed_tables = true</code>; (4) complete <strong>C2</strong> lockless/NMI/RCU barriers; (5) clear <code>mm-&gt;owner</code> plus <code>synchronize_rcu()</code>, set <code>MMF_OOM_SKIP</code> (skipped by <code>exit_mmap()</code> on empty trees), drop <code>mm</code> safely outside IRQ context, and release frames/tables. Keep empty lower tables until teardown or reclaim safely under directory + <strong>C2</strong> barriers; <strong>any reuse pool during sandbox lifetime must segregate pages strictly by level (<code>P4D</code>/<code>PUD</code>/<code>PMD</code>/<code>PTE</code>)</strong> so an NMI <code>perf_get_pgtable_size()</code> reader never mistakes a reused leaf PTE page for a PMD directory.</li>
 </ul>
-<p><em>Proposed difference from native Asterinas (pseudocode):</em></p>
-<pre><code class="language-rust">// Native Asterinas, for comparison:
-//     pub struct PageTable&lt;C&gt; { root: PageTableNode&lt;C&gt; }  // `Frame&lt;PageTablePageMeta&lt;C&gt;&gt;`
-//     pub(super) struct PageTableGuard&lt;'rcu, C&gt; { inner: PageTableNodeRef&lt;'rcu, C&gt; }
-
-// vOSTD: the root is Linux's `mm-&gt;pgd`, which has no `MetaSlot`,
-// so its lock and child count move into `PageTable`.
-pub struct PageTable&lt;C: PageTableConfig&gt; {
-    root_paddr: Paddr,                     // Physical address of `mm-&gt;pgd`
-    root_lock: RawSpinLock,                // Guards user slots `0..255` and `root_nr_children`
-    root_nr_children: SyncUnsafeCell&lt;u16&gt;, // Valid user slots; accessed only under `root_lock`
-    _marker: PhantomData&lt;C&gt;,
-}
-
-pub(super) enum PageTableGuard&lt;'rcu, C: PageTableConfig&gt; {
-    Root(&amp;'rcu PageTable&lt;C&gt;),         // L4: holds `root_lock`
-    Lower(PageTableNodeRef&lt;'rcu, C&gt;), // L3 to L1: holds the `MetaSlot` lock, as in Asterinas
-}
-
-impl&lt;'rcu, C: PageTableConfig&gt; PageTableGuard&lt;'rcu, C&gt; {
-    // `level()` and `Drop` dispatch the same way (`Root` returns `C::NR_LEVELS` and unlocks `root_lock`).
-    fn paddr(&amp;self) -&gt; Paddr {
-        match self { Self::Root(pt) =&gt; pt.root_paddr, Self::Lower(n) =&gt; n.paddr() }
-    }
-    fn nr_children_mut(&amp;mut self) -&gt; &amp;mut u16 {
-        match self {
-            Self::Root(pt) =&gt; unsafe { &amp;mut *pt.root_nr_children.get() },
-            Self::Lower(n) =&gt; unsafe { &amp;mut *n.meta().nr_children.get() },
-        }
-    }
-    // `mm-&gt;pgd` is never detached, and lower tables stay attached (`CAN_PRUNE_SUBTREE = false`).
-    fn is_stray(&amp;self) -&gt; bool {
-        match self { Self::Root(_) =&gt; false, Self::Lower(n) =&gt; unsafe { *n.meta().stray.get() } }
-    }
-}
-
-// `try_traverse_and_lock_subtree_root()` picks the guard by level via `lock_table()`:
-fn lock_table&lt;'rcu, C: PageTableConfig&gt;(
-    pt: &amp;'rcu PageTable&lt;C&gt;,
-    level: PagingLevel,
-    paddr: Paddr,
-    _guard: &amp;'rcu dyn InAtomicMode,
-) -&gt; PageTableGuard&lt;'rcu, C&gt; {
-    if level == C::NR_LEVELS {
-        debug_assert_eq!(paddr, pt.root_paddr);
-        pt.root_lock.lock();
-        PageTableGuard::Root(pt)
-    } else {
-        // SAFETY: `paddr` came from a live parent and lower tables stay attached until teardown.
-        let node = unsafe { PageTableNodeRef::&lt;'rcu, C&gt;::borrow_paddr(paddr) };
-        node.meta().lock.lock();
-        PageTableGuard::Lower(node)
-    }
-}</code></pre>
-<p><code>Entry</code>, which edits one slot of a locked table, only calls the guard’s <code>write_pte()</code> and <code>nr_children_mut()</code>, so its code needs no change.</p>
-<p><strong>Only <code>map</code> allocates page tables.</strong> Because vOSTD retains lower tables until teardown (<a href="#paths-that-walk-page-tables-without-vmas">Rule 2</a>), allocating missing tables during <code>query</code> or <code>unmap</code> (as native Asterinas does to lock a covering subtree) would waste empty tables on unmapped ranges. <strong>vOSTD’s <code>query</code> and <code>unmap</code> therefore stop at the lowest existing table</strong>; only <code>map</code> allocates, and any sandbox that exhausts its grant panics without affecting the host.</p>
-<h4 id="cross-cpu-tlb-flushes"><a class="header" href="#cross-cpu-tlb-flushes">Cross-CPU TLB flushes</a></h4>
-<div class="background">
-<p><strong>Asterinas: how OSTD flushes TLBs.</strong> On bare metal, each <code>VmSpace</code> tracks which CPUs currently run it in <code>cpus: AtomicCpuSet</code>. Every <code>CursorMut</code> owns a <code>TlbFlusher</code> that points to <code>self.cpus</code>. On <code>dispatch_tlb_flush()</code>, OSTD sends a hardware IPI to the other CPUs in that set so each runs <code>invlpg</code> locally, flushes the current CPU, and waits for remote IPIs in <code>sync_tlb_flush()</code>:</p>
-<pre><code class="language-rust">// Native Asterinas (`ostd/src/mm/vm_space.rs`, `ostd/src/mm/tlb.rs`):
-struct VmSpace { pt: PageTable&lt;UserPtConfig&gt;, cpus: AtomicCpuSet, /* ... */ }
-
-// On `VmSpace::activate()`:
-self.cpus.add(cpu, Ordering::Acquire);
-last.cpus.remove(cpu, Ordering::Relaxed);
-
-// On `TlbFlusher::dispatch_tlb_flush()` and `sync_tlb_flush()`:
-let mut target_cpus = self.target_cpus.load(Ordering::Release);
-let flush_self = target_cpus.contains(cur_cpu);
-if flush_self { target_cpus.remove(cur_cpu); }
-let pending_ipis = ipi_sender.inter_processor_call(&amp;target_cpus, do_remote_flush);
-if flush_self { self.ops_stack.flush_all(); } // local `invlpg` / `CR3` reload
-pending_ipis.wait();                          // in `sync_tlb_flush()`</code></pre>
-</div>
-
-<p><strong>In vOSTD, bare <code>invlpg</code> and <code>VmSpace::cpus</code> no longer work because Linux owns the state needed to flush TLBs.</strong> Each tenant <code>VmSpace</code> maps to one shared Linux <code>mm_struct</code>: every carrier running a thread of that tenant activates and shares the same <code>mm_struct</code>, just like threads of an ordinary Linux process. Linux keeps two pieces of TLB state that vOSTD does not have:</p>
+<h4 id="candidate-2b-unique-invariants-and-hard-constraints-b1b5"><a class="header" href="#candidate-2b-unique-invariants-and-hard-constraints-b1b5">Candidate 2B unique invariants and hard constraints (B1–B5)</a></h4>
+<p>Configuring one static <code>VM_PFNMAP | VM_IO | VM_DONTDUMP | VM_DONTCOPY | VM_SHARED</code> placeholder VMA (with a virtual device <code>vm_file</code>, <code>vm_ops-&gt;access = NULL</code>, and <code>vm_ops-&gt;pfn_mkwrite</code>) suppresses most Linux walkers (<code>oom_reaper</code>, <code>ptrace</code>/mem, <code>migrate_pages</code>, <code>khugepaged</code>, <code>ksm</code>, <code>mlock</code>, <code>uprobes</code>) and automates <code>exit_mmap()</code> teardown. Without modifying core Linux MM, however, Candidate 2B hits five hard constraints:</p>
 <ul>
-<li><strong>Which physical CPUs cached the space (<code>mm_cpumask</code>).</strong> <code>VmSpace::cpus</code> tracks virtual CPUs (carrier threads), not physical CPUs. Sibling carriers run on different physical CPUs, and Linux can migrate even a single carrier from one physical CPU to another, leaving stale TLB entries behind. <strong>Only Linux’s <code>mm_cpumask</code> knows every physical CPU that cached the space.</strong></li>
-<li><strong>Which extra TLB caches live on the same physical CPU (PCID and PTI).</strong> Bare-metal Asterinas clears the TLB on a context switch and shares one TLB between kernel and user mode, so a local <code>invlpg</code> clears everything on that CPU. Linux instead keeps multiple tagged TLB caches (PCIDs) alive on one CPU at the same time: caches for switched-out processes, and under PTI, separate kernel and user caches for the current process. Because vOSTD runs in kernel mode, <strong>a bare <code>invlpg</code> clears only the current kernel cache and misses both switched-out processes and the tenant’s user-mode cache</strong>. Linux tracks and flushes those caches itself (using <code>tlb_gen</code> on context switches and <code>INVPCID</code> or <code>user_pcid_flush_mask</code> on return to user mode).</li>
+<li><strong>B1 (<code>PROT_NONE</code> isolation break and infinite fault loop):</strong> Non-present non-zero PTEs trigger swap-entry parsing in <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L1613"><code>zap_pte_range()</code></a> and <code>/proc</code> readers, whereas <code>_PAGE_PROTNONE | _PAGE_SPECIAL</code> causes <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L5546"><code>do_numa_page()</code></a> to silently restore full RWX permissions under <code>CONFIG_NUMA_BALANCING=y</code> (isolation bypass) and spin in infinite <code>#PF</code>s when disabled. Non-present slots must stay zeroed behind a <code>withheld</code> side table.</li>
+<li><strong>B2 (2 MiB / 1 GiB huge-page ban):</strong> <a href="https://elixir.bootlin.com/linux/v6.12/source/fs/proc/task_mmu.c#L1761"><code>pagemap_pmd_range()</code></a> walks <code>struct page</code> entries blindly while ignoring both <code>VM_PFNMAP</code> and <code>pmd_special()</code>, and <code>THP=n</code> crashes <code>zap_pmd_range()</code> on leaf PMDs.</li>
+<li><strong>B3 (Sleepable, unexported table allocation outside grant):</strong> Lower-table allocators are unexported; module-accessible <code>apply_to_page_range()</code> allocates via sleepable <code>GFP_PGTABLE_USER</code> and host <code>ptl</code> allocations outside the grant quota, breaking <code>CursorMut</code> and retaining empty tables until exit.</li>
+<li><strong>B4 (Four open external <code>ptl</code> readers):</strong> <code>/proc/&lt;pid&gt;/smaps</code> (<code>smaps_rollup</code>), <code>numa_maps</code>, <code>pagemap</code>, and <code>move_pages(..., nodes = NULL)</code> still acquire unexported internal PTE locks (<code>ptl</code>), creating KCSAN races against unsynchronized direct edits.</li>
+<li><strong>B5 (<code>page_table_check=on</code> panic and <code>vm_ops</code> ordering):</strong> With <code>page_table_check=on</code>, <code>exit_mmap()</code> audits <code>_PAGE_SPECIAL</code> user PTEs and hits <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/page_table_check.c#L87"><code>BUG_ON</code></a> on uncounted direct writes; <code>vm_ops-&gt;close()</code> also executes after <code>free_pgtables()</code>, still requiring explicit <code>mmget()</code>, leaf clearing, and <code>mm-&gt;owner</code> cleanup on early <code>VmSpace</code> teardown.</li>
 </ul>
-<pre class="mermaid">flowchart TB
-    subgraph V["What vOSTD sees (vCPUs)"]
-        direction LR
-        V0["vCPU 0: edits PTE in RAM"]
-        V1["vCPU 1: shares same VmSpace"]
-    end
-
-    subgraph P["What Linux mm_struct tracks (physical CPUs)"]
-        direction TB
-        MM["Shared mm_struct: mm_cpumask = {CPU 1, CPU 2}"]
-        subgraph CPU1["Physical CPU 1 (runs vCPU 0)"]
-            direction LR
-            K1["Current kernel TLB (local invlpg hits ONLY this)"]
-            U1["PTI user TLB and switched-out PCIDs (invlpg misses)"]
-        end
-        subgraph CPU2["Physical CPU 2 (runs vCPU 1 or migrated vCPU)"]
-            U2["Remote physical CPU TLB (invlpg misses)"]
-        end
-    end
-
-    V0 -- "calls vm_flush(mm)" --&gt; MM
-    MM -- "flushes PTI user and cached PCIDs" --&gt; U1
-    MM -- "sends shootdown IPI via mm_cpumask" --&gt; U2
-</pre>
-
-<p><strong>Rule: flush TLBs only through <code>vm_flush</code>.</strong> vOSTD <strong>replaces <code>VmSpace::cpus</code>, IPI dispatch, and local <code>invlpg</code> inside <code>TlbFlusher::dispatch_tlb_flush()</code> with the <code>vm_flush</code> host service</strong>, which calls Linux’s <code>flush_tlb_mm_range()</code> synchronously (making <code>sync_tlb_flush()</code> a no-op). <code>TlbFlusher</code> keeps Asterinas’s 32-page coalescing threshold (<code>TLB_FLUSH_ALL</code>). Because <code>vm_flush</code> never sleeps and host hardware interrupts stay enabled so shootdown IPIs drain, calling <code>vm_flush</code> under page-table node locks obeys the non-sleeping rule (<a href="#the-rule-about-sleeping">Rule 2</a>) and cannot deadlock.</p>
-<h4 id="direct-user-copies-via-validated-image-exception-tables"><a class="header" href="#direct-user-copies-via-validated-image-exception-tables">Direct user copies via validated image exception tables</a></h4>
-<div class="background">
-<p><strong>Asterinas: how OSTD copies user memory.</strong> On bare metal, <code>VmReader</code> and <code>VmWriter</code> pass user virtual addresses directly to short assembly helpers (<code>__memcpy_fallible</code>, <code>__memset_fallible</code>, <code>__atomic_load_fallible</code>, and <code>__atomic_cmpxchg_fallible</code>) so the CPU’s MMU and TLB translate them:</p>
-<pre><code class="language-asm">// Native Asterinas (`ostd/src/arch/x86/mm/memcpy_fallible.S`):
-__memcpy_fallible:
-    mov rcx, rdx         // rcx = remaining bytes
-.move:
-    rep movsb            // copies through user virtual addresses (hardware MMU/TLB)
-.memcpy_exit:
-    mov rax, rcx         // returns bytes not yet copied (0 = all copied)
-    ret
-// `.ex_table` records one pair: (.move -&gt; .memcpy_exit)
-</code></pre>
-<p>When <code>.move</code> runs in kernel mode, three outcomes are possible: (1) the pages are mapped and <code>rep movsb</code> finishes normally, returning <code>0</code>; (2) a valid user page is unmapped or read-only, so <code>#PF</code> enters OSTD’s fault handler, which runs <code>USER_PAGE_FAULT_HANDLER</code> to map or copy-on-write the page and resumes <code>.move</code>; or (3) the user address is invalid and <code>USER_PAGE_FAULT_HANDLER</code> fails, so OSTD looks up <code>.move</code> in <code>.ex_table</code> and redirects <code>RIP</code> to <code>.memcpy_exit</code>, returning the remaining count as an error instead of panicking. Because every copy uses the hardware TLB, a TLB flush automatically stops concurrent copies on other CPUs.</p>
-</div>
-
-<div class="background">
-<p><strong>x86-64: Supervisor Mode Access Prevention (SMAP).</strong> While running in kernel mode (Ring 0), <code>CR3</code> maps both kernel memory and the current process’s user pages (<code>U/S = 1</code>). When the host enables SMAP (<code>CR4.SMAP = 1</code>), any kernel-mode data read or write to a user page faults with <code>#PF</code> while <code>RFLAGS.AC = 0</code>, even if the page is present and writable. Kernel copy helpers temporarily set <code>RFLAGS.AC = 1</code> with <code>stac</code> before touching user memory and clear it with <code>clac</code> afterward; on CPUs without SMAP, <code>stac</code> and <code>clac</code> raise <code>#UD</code>. If a <code>#PF</code> occurs while <code>RFLAGS.AC = 1</code>, the CPU saves <code>AC = 1</code> in the exception frame (<code>regs-&gt;flags</code>), so any <code>#PF</code> fixup that redirects <code>regs-&gt;ip</code> to a recovery path must clear <code>X86_EFLAGS_AC</code> in <code>regs-&gt;flags</code> before returning, or normal kernel code would resume with SMAP disabled.</p>
-</div>
-
-<p><strong>Why bare-metal <code>__memcpy_fallible</code> cannot run unchanged inside Linux.</strong> Running Asterinas’s copy helpers inside a Linux host hits two immediate obstacles:</p>
-<ul>
-<li><strong>SMAP blocks kernel accesses to user addresses.</strong> Linux enables <code>CR4.SMAP</code> on hosts that support it, whereas bare-metal Asterinas executes <code>rep movsb</code> on user addresses without <code>stac</code>/<code>clac</code>. Without setting <code>RFLAGS.AC</code>, every user copy faults even on mapped, writable pages.</li>
-<li><strong>Linux owns the kernel-mode <code>#PF</code> entry.</strong> Because x86-64 Linux dispatches <code>#PF</code> by virtual address, a kernel-mode <code>rep movsb</code> hitting an unmapped, copy-on-write, or invalid user address (<code>&lt; TASK_SIZE_MAX</code>) still enters <code>do_user_addr_fault()</code>, but with <code>!user_mode(regs)</code>. That bypasses the <code>user_mode(regs)</code> hook installed earlier for tenant traps, fails Linux’s VMA lookup on the empty <code>mm_mt</code>, and falls into <code>kernelmode_fixup_or_oops()</code>. <strong>Linux searches only its own and loaded modules’ exception tables, misses the kernelet image’s <code>.ex_table</code>, and treats the fault as a host kernel oops.</strong> Nor can Linux invoke Asterinas’s <code>USER_PAGE_FAULT_HANDLER</code> directly from inside Linux’s <code>#PF</code> handler.</li>
-</ul>
-<p><strong>Why we drop software copies (<code>copy_regions()</code>).</strong> In the accepted design (<a href="#copying-to-and-from-the-tenant">What vOSTD adds on top</a>), vOSTD worked around delayed <code>CR3</code> adoption by walking <code>mm-&gt;pgd</code> in software and copying through <code>linear_map_base</code>. Keeping that path forces per-page 4-level software walks, requires a redundant vOSTD RCU layer (<code>rcu::read()</code> / <code>rcu::synchronize()</code>) because <code>vm_flush</code> cannot revoke <code>linear_map_base</code> accesses, and forces software demand-paging retries.</p>
-<p><strong>Direct hardware copies with validated <code>.ex_table</code> fixups.</strong> Because <code>VmSpace::activate()</code> now switches <code>CR3</code> immediately (native Asterinas already forbids readers/writers on inactive spaces), <strong>vOSTD drops <code>copy_regions()</code> and its software RCU layer</strong>, solving the two Linux obstacles with four pieces:</p>
-<ol>
-<li><strong>Conditional <code>stac</code> / <code>clac</code> inside the four assembly helpers.</strong> Gate <code>stac</code>/<code>clac</code> on <code>BootArgs::smap_enabled</code> tightly around <code>.move</code> and <code>.memcpy_exit</code> <strong>so no Rust code runs with <code>RFLAGS.AC = 1</code></strong>. Block <code>klet_virq_redirect()</code> while <code>X86_EFLAGS_AC</code> or <code>c-&gt;vrec.copy_fault.pending</code> is set, and bound each copy chunk (e.g., 64 KiB) so large copies cannot starve virtual timer ticks.</li>
-<li><strong>Load-time <code>.ex_table</code> validation.</strong> At <code>KLET_KIND_REGISTER</code>, verify that every <code>(inst_offset, recovery_offset)</code> pair in the image’s <code>.ex_table</code> <strong>points strictly inside immutable <code>.text</code></strong>.</li>
-<li><strong>Kernel-mode <code>#PF</code> fixup (<code>on_kernel_fault</code>).</strong> Hook <code>do_user_addr_fault()</code> after Linux’s SMEP/RSVD/SMAP checks and before <code>faulthandler_disabled()</code> and VMA lookup. On a matching carrier fault (<code>!user_mode(regs)</code>, <code>addr &lt; TASK_SIZE_MAX</code>, <code>regs-&gt;ip</code> in validated <code>.ex_table</code>), save <code>(addr, error_code, pending = 1)</code> in the carrier’s logical <code>c-&gt;vrec.copy_fault</code> (migration-safe), <strong>clear <code>X86_EFLAGS_AC</code>, rewrite <code>regs-&gt;ip</code> to the recovery label</strong>, and return <code>true</code> so <code>iret</code> resumes cleanly with SMAP closed. Other kernel faults stay on Linux’s exception tables.</li>
-<li><strong>Resolve and retry (<code>retry_image_access()</code> / <code>retry_image_atomic()</code>).</strong> On a short copy or <code>!0u64</code> atomic error, vOSTD reads and clears <code>vrec.copy_fault</code>, calls <code>USER_PAGE_FAULT_HANDLER</code> in normal kernel context, and retries the remaining suffix (stopping after <code>MAX_STALLED_FAULTS = 8</code> zero-progress faults).</li>
-</ol>
-<pre class="mermaid">sequenceDiagram
-    participant VO as vOSTD (retry_image_access and __memcpy_fallible)
-    participant LN as Linux do_user_addr_fault and endovisor
-    participant KP as Asterinas USER_PAGE_FAULT_HANDLER
-
-    Note over VO,KP: Example: copy 8 KiB (page 1 mapped, page 2 needs demand paging)
-    VO-&gt;&gt;VO: clear vrec.copy_fault.pending = 0
-    VO-&gt;&gt;VO: stac (if SMAP), then rep movsb copies page 1 (4 KiB) and faults on page 2
-    VO-&gt;&gt;LN: hardware page fault (saves RIP = .move, AC = 1, rcx = 4096 in regs)
-    Note over LN: kernel mode, user address, regs.ip in validated .ex_table
-    LN-&gt;&gt;LN: save (addr, error, pending = 1) in carrier vrec, clear AC, set regs.ip = .memcpy_exit
-    LN--&gt;&gt;VO: return from page fault, iret jumps to .memcpy_exit (AC = 0), returns rcx = 4096
-    VO-&gt;&gt;VO: read (addr, error) from carrier vrec, then clear pending = 0
-    VO-&gt;&gt;KP: call USER_PAGE_FAULT_HANDLER(fault) in normal kernel context
-    KP--&gt;&gt;VO: maps page 2 and returns Ok (on Err, stop and return PageFault)
-    VO-&gt;&gt;VO: retry remaining 4 KiB: stac, rep movsb finishes (rcx = 0), clac
-</pre>
-
-<p><em>Proposed kernel-mode copy fixup, virtual-IRQ guard, and vOSTD retry loop (pseudocode, matching Asterinas’s <code>ostd/src/mm/io/mod.rs</code>):</em></p>
-<pre><code class="language-c">// Endovisor `on_kernel_fault()` (called from `do_user_addr_fault()` after SMAP check, before `faulthandler_disabled()`):
-if (!user_mode(regs) &amp;&amp; c &amp;&amp; addr &lt; TASK_SIZE_MAX &amp;&amp; in_image_text(c-&gt;inst, regs-&gt;ip)) {
-    unsigned long recovery = lookup_validated_ex_table(c-&gt;inst-&gt;kind, regs-&gt;ip);
-    if (recovery) {
-        c-&gt;vrec.copy_fault.addr = addr;
-        c-&gt;vrec.copy_fault.error = error_code;
-        smp_store_release(&amp;c-&gt;vrec.copy_fault.pending, 1); // Defer virtual IRQs until cleared
-        regs-&gt;flags &amp;= ~X86_EFLAGS_AC;                     // Close SMAP window before `iret`
-        regs-&gt;ip = recovery;                               // Resume at recovery label (e.g., `.memcpy_exit`)
-        return true;
-    }
-}
-
-// In `klet_virq_redirect()`: do not interrupt an open SMAP window or unread fault record.
-if ((regs-&gt;flags &amp; X86_EFLAGS_AC) || smp_load_acquire(&amp;c-&gt;vrec.copy_fault.pending))
-    return false;
-</code></pre>
-<pre><code class="language-rust">// vOSTD (`retry_image_access()`): `__memcpy_fallible` wraps only `rep movsb` with conditional `stac`/`clac`.
-while copied &lt; len {
-    let chunk = (len - copied).min(MAX_COPY_CHUNK); // Keep each SMAP window bounded (e.g., 64 KiB)
-    clear_image_copy_fault();
-    let advanced = run_fallible_copy_chunk(copied, chunk);
-    copied += advanced;
-    if advanced == chunk { continue; }
-    let Some(fault) = take_image_copy_fault() else { break; };
-    stalled = if advanced == 0 { stalled + 1 } else { 0 };
-    if stalled &gt;= MAX_STALLED_FAULTS || !resolve_image_copy_fault(&amp;fault) { break; }
-}</code></pre>
-<p><strong>With hardware user copies in place, <code>vm_flush</code> revokes both user-mode TLB entries and concurrent kernel copies in one step.</strong> vOSTD no longer needs <code>copy_regions()</code>, <code>rcu::read()</code>, or <code>rcu::synchronize()</code>, leaving Linux’s host RCU at teardown as the only RCU layer in the design.</p>
-<h4 id="zero-heap-two-pass-unmap"><a class="header" href="#zero-heap-two-pass-unmap">Zero-heap two-pass <code>unmap</code></a></h4>
-<div class="background">
-<p><strong>Asterinas: how OSTD unmaps ranges.</strong> <code>unmap</code> must disconnect PTEs and flush cross-CPU TLBs before dropping the physical frames (<code>UFrame</code>). On bare metal, <code>CursorMut::unmap()</code> calls <code>pt_cursor.take_next()</code> to clear entries and queues the removed objects into <code>TlbFlusher</code>’s heap <code>frame_keeper: Vec</code> until <code>dispatch_tlb_flush()</code> finishes. Whenever <code>unmap</code> covers an entire lower table, <code>take_next()</code> detaches the whole table as one <code>StrayPageTable</code> entry, so <code>unmap(64 MiB)</code> queues only 32 L1 tables (256 B) and <code>unmap(1 GiB)</code> queues 1 L2 table (8 B):</p>
-<pre><code class="language-rust">// Native Asterinas (`ostd/src/mm/vm_space.rs`, `CursorMut::unmap`):
-while let Some(frag) = unsafe { self.pt_cursor.take_next(end_va - self.virt_addr()) } {
-    match frag {
-        PageTableFrag::Mapped { va, item } =&gt; {
-            // Pushes each leaf `UFrame` into `self.flusher`'s `frame_keeper: Vec`.
-            self.flusher.issue_tlb_flush_with(TlbFlushOp::for_single(va), rcu_frame);
-        }
-        PageTableFrag::StrayPageTable { pt, va, len, num_frames } =&gt; {
-            // Detaches one whole L1/L2 table as 1 entry in `frame_keeper: Vec`.
-            self.flusher.issue_tlb_flush_with(TlbFlushOp::for_range(va..va + len), pt);
-        }
-    }
-}
-self.flusher.dispatch_tlb_flush(); // Flushes TLBs, then drops `frame_keeper`.</code></pre>
-</div>
-
-<p>Because vOSTD keeps L1 to L3 tables attached until teardown (<code>CAN_PRUNE_SUBTREE = false</code>; <a href="#paths-that-walk-page-tables-without-vmas">Paths that walk page tables without VMAs</a>), <strong><code>take_next()</code> can never detach a <code>StrayPageTable</code> and must handle every leaf individually</strong>. Keeping a separate temporary list then forces a bad tradeoff:</p>
-<ul>
-<li><strong>Keeping <code>frame_keeper: Vec</code> risks OOM while freeing memory.</strong> Pushing 16,384 frames (64 MiB) or 262,144 frames (1 GiB) into <code>frame_keeper: Vec</code> allocates and grows 128 KiB to 2 MiB of contiguous heap memory while holding page-table spin locks, so an <code>unmap</code> meant to free memory can fail with OOM under memory pressure.</li>
-<li><strong>Flushing a fixed-size local batch multiplies cross-CPU IPIs.</strong> Buffering 64 to 256 pages at a time avoids heap allocation, but splits one 64 MiB <code>munmap</code> into 64 to 256 cross-CPU <code>vm_flush</code> IPIs.</li>
-</ul>
-<p>Because <code>CursorMut</code> already holds exclusive locks on the target subtree and leaves the L1 tables in place, vOSTD removes <code>frame_keeper: Vec</code> and uses the <strong>L1 leaf slots themselves</strong> as the temporary list across two cursor passes. Pass 1 disconnects each mapped leaf (<code>PRESENT = 0</code>, software bit <code>PTE_UNMAPPING = 1</code>, keeping the physical address in the L1TF-inverted format of <a href="#linux-compatible-pte-encoding">Linux-compatible PTE encoding</a>) and flushes TLBs once; Pass 2 rewinds with <code>self.pt_cursor.jump(start_va)</code>, clears each <code>PTE_UNMAPPING</code> slot to <code>PteState::Absent</code> (<code>0</code>), and drops <code>old_frame</code> directly:</p>
-<p><em>Proposed difference from native Asterinas (<code>CursorMut::unmap</code> in <code>ostd/src/mm/vm_space.rs</code>):</em></p>
-<pre><code class="language-rust">pub fn unmap(&amp;mut self, len: usize) -&gt; usize {
-    let start_va = self.virt_addr();
-    let end_va = start_va + len;
-    if len == 0 {
-        return 0;
-    }
-
-    // Pass 1: mark mapped leaves `PTE_UNMAPPING` (`PRESENT = 0`, keep PFN in place),
-    // then flush TLBs once (coalescing &gt;= 32 pages into one `vm_flush`).
-    while let Some((va, was_present)) =
-        self.pt_cursor.mark_unmapping_next(end_va - self.virt_addr())
-    {
-        if was_present {
-            self.flusher.issue_tlb_flush(TlbFlushOp::for_single(va));
-        }
-    }
-    self.flusher.dispatch_tlb_flush();
-
-    // Pass 2: rewind inside the same locked subtree, replace `PTE_UNMAPPING` with
-    // `PteState::Absent` (`0`), and drop each tracked `UFrame` directly.
-    let mut num_unmapped = 0;
-    self.pt_cursor.jump(start_va).unwrap();
-    while let Some(PageTableFrag::Mapped { item, .. }) =
-        unsafe { self.pt_cursor.take_unmapping_next(end_va - self.virt_addr()) }
-    {
-        if let MappedItem::TrackedFrame(old_frame) = item.mapped_item {
-            drop(old_frame);
-        }
-        num_unmapped += 1;
-    }
-    num_unmapped
-}</code></pre>
-<p>This solves both halves of the problem with <strong>zero heap allocation</strong> and <strong>at most one <code>vm_flush</code></strong>. Between Pass 1 and Pass 2, the cursor’s subtree locks block concurrent kernelet walks, while <code>PRESENT = 0</code> stops both the hardware MMU and Linux’s lockless walkers (<code>perf</code> and <code>gup_fast</code>). Only empty L1–L3 page-table pages stay until <code>VmSpace</code> destruction; all user data frames (<code>UFrame</code>) are freed immediately in Pass 2. (If <code>KLET_KILL</code> interrupts between the two passes, the host teardown barrier reclaims the whole grant without reading lower tables.)</p>
-<h4 id="non-sleeping-switches-and-vmspace-retirement"><a class="header" href="#non-sleeping-switches-and-vmspace-retirement">Non-sleeping switches and <code>VmSpace</code> retirement</a></h4>
-<p><strong>Switching and destroying a <code>VmSpace</code> must both remain completely non-sleeping on Linux</strong>, eliminating any distinction between atomic drop points and sleepable drain points:</p>
-<ol>
-<li><strong>Immediate, non-sleeping <code>CR3</code> switches (<code>vm_activate</code>).</strong> The accepted design deferred switching <code>CR3</code> until user-mode entry (<code>klet_space_adopt</code>) to avoid sleeping inside <code>VmSpace::activate()</code>. To support direct hardware user copies in kernel mode, <code>VmSpace::activate()</code> now switches <code>current-&gt;mm</code> and <code>CR3</code> immediately through <code>vm_activate(root_paddr)</code>. Because <code>activate()</code> runs in scheduler context with virtual interrupts disabled and Linux’s <code>mmput()</code> may sleep, <code>vm_activate</code> switches <code>CR3</code> via <code>kernelet_switch_mm()</code> and drops the previous <code>mm</code> reference with non-sleeping <code>mmput_async()</code> (switching back to <code>c-&gt;blank_mm</code> on <code>vm_activate(0)</code> when a vCPU goes idle). <strong>vOSTD calls <code>vm_activate()</code> before dropping the previous <code>Arc&lt;VmSpace&gt;</code> so <code>VmSpace::drop</code> never runs on an <code>mm</code> still loaded in <code>CR3</code>.</strong></li>
-<li><strong>Non-sleeping <code>vm_destroy()</code> and deferred grant reclaim.</strong> Using the <code>call_rcu()</code> / <code>rcu_done_seq</code> barrier from <a href="#address-space-teardown-without-vmas">Address-space teardown without VMAs</a>, <code>VmSpace::new()</code> pre-allocates a <code>pending_reclaim</code> node so <code>Drop</code> neither allocates nor sleeps: it detaches user roots, obtains <code>seq</code> from non-sleeping <code>vm_destroy()</code>, pushes <code>(seq, l3_roots)</code> onto the queue, and reclaims earlier ready nodes via <code>drain_ready()</code>. Only <code>vm_create</code> (when pending spaces exceed a cap or grant memory is tight) and <code>KLET_KILL</code> / sandbox teardown call sleepable <code>rcu_barrier()</code> to drain outstanding callbacks.</li>
-</ol>
-<pre><code class="language-rust">// Non-sleeping `Drop` (`prototype/vostd/src/mm/vm_space.rs`):
-impl Drop for VmSpace {
-    fn drop(&amp;mut self) {
-        let mut node = self.pending_reclaim.take().unwrap(); // Pre-allocated in `VmSpace::new()`
-        node.l3_roots = detach_user_pgd_roots(self.pt.root_paddr(), pti_enabled());
-        node.seq = host_vm_destroy(self.pt.root_paddr());    // Non-sleeping: flushes caches, schedules `call_rcu()`
-        pending_reclaim::push(node);
-        pending_reclaim::drain_ready();                      // Reclaims earlier queued nodes whose `seq &lt;= boot_args().rcu_done_seq`
-    }
-}
-
-fn drain_ready() {
-    let done = boot_args().rcu_done_seq.load(Ordering::Acquire);
-    while let Some(node) = pending_reclaim::pop_if_le(done) {
-        for l3_paddr in node.l3_roots.into_iter().filter(|&amp;p| p != 0) {
-            drop(unsafe { PageTableNode::from_raw(l3_paddr) }); // Recursively frees L3..L1 and remaining `UFrame`s
-        }
-    }
-}</code></pre>
-<h4 id="linux-compatible-pte-encoding"><a class="header" href="#linux-compatible-pte-encoding">Linux-compatible PTE encoding</a></h4>
-<div class="background">
-<p><strong>x86-64: page-table entries and their encoding.</strong> An x86-64 page-table entry is one 64-bit word. Bits 12 to 51 hold a physical address: the next-level table in an upper-level entry, or the mapped page in a leaf. The other bits are flags. Hardware defines most of them: present (bit 0), writable (bit 1), user-accessible (bit 2), the cache-type bits <code>PWT</code>, <code>PCD</code>, and <code>PAT</code> (bits 3, 4, and 7), accessed and dirty (bits 5 and 6, which the CPU sets on access and on write), global (bit 8), protection key (bits 59 to 62), and no-execute (bit 63). The CPU ignores a few bits, such as bits 9 to 11 and 52 to 58, and the OS keeps its own information there. <em>Encoding</em> an entry means packing a mapping’s physical page, permissions, and cache type into this word; <em>decoding</em> reverses it. Some flags mean what the kernel configured them to mean. The three cache-type bits select one of eight slots in the <code>IA32_PAT</code> register, which the kernel fills at boot, and bit 63 is valid only when the kernel has enabled no-execute. When the present bit is clear, the CPU ignores every other bit, so the OS may store anything there.</p>
-</div>
-
-<p>Bare-metal Asterinas encodes entries its own way, and that works because it owns the machine. It fills <code>IA32_PAT</code> so that bit 7 never changes the cache type, and then uses bit 7 as its own mark for a mapped leaf. No other code reads its page tables. The accepted kernelet design never ran this encoder on Linux, because Linux’s helpers wrote every tenant entry. This proposal makes vOSTD write entries directly, into tables under Linux’s <code>mm-&gt;pgd</code>, so <strong>the encoding must now also suit Linux</strong>. Two readers matter: Linux’s <code>perf</code> sampling walks these tables and checks entries against Linux’s conventions, and the CPU decodes every entry by settings that Linux chose at boot.</p>
-<p>The table compares how the two encoders write the same mappings. <strong>Two differences break the host today.</strong> The others are harmless for the mappings vOSTD creates now, but they would break once vOSTD used another cache type or a carrier used shadow stacks.</p>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Entry</th><th>Native Asterinas</th><th>Linux (accepted design)</th><th>Effect on Linux</th></tr>
-</thead>
-<tbody>
-<tr><td>Upper-level entry (L4 to L2)</td><td><code>PRESENT</code>, <code>RW</code>, <code>USER</code></td><td>Also <code>ACCESSED</code> and <code>DIRTY</code> (<code>_PAGE_TABLE</code>)</td><td><strong>Breaks the host.</strong> <code>pmd_bad()</code> requires <code>DIRTY</code> in an L2 entry, so <code>pte_offset_map()</code> refuses the entry and logs <code>bad pmd</code>. With page-size sampling, <code>perf_get_page_size()</code> retries the same entry forever inside an NMI, and the CPU hangs.</td></tr>
-<tr><td>Leaf</td><td>Bit 9 clear</td><td>Bit 9 (<code>_PAGE_SPECIAL</code>) set</td><td><strong>Breaks a Linux contract.</strong> <code>perf_virt_to_phys()</code> takes a reference on the frame’s <code>struct page</code> (<a href="#paths-that-walk-page-tables-without-vmas">Paths that walk page tables without VMAs</a>).</td></tr>
-<tr><td>Writeback leaf</td><td>Bit 7 set as Asterinas’s leaf mark</td><td>Bit 7 clear</td><td>Harmless now: bit 7 selects <code>IA32_PAT</code> slot 4, which Linux also sets to Writeback. Any other cache type would select the wrong slot.</td></tr>
-<tr><td>Read-only leaf already written</td><td><code>RW = 0</code>, <code>DIRTY = 1</code></td><td>Dirty state moved to bit 58 (<code>_PAGE_SAVED_DIRTY</code>)</td><td>Harmless unless the carrier enables CET shadow stacks, which treat <code>RW = 0, DIRTY = 1</code> as a shadow-stack page.</td></tr>
-<tr><td>No-access leaf</td><td><code>PRESENT = 0</code>, bit 7 set, real frame number</td><td><code>PRESENT = 0</code>, bit 8 set, inverted frame number</td><td>Low risk: on CPUs with L1TF, speculation reads through the real frame number, but that frame belongs to the tenant.</td></tr>
-</tbody>
-</table>
-</div>
-<p><strong>vOSTD therefore encodes every entry to match Linux’s conventions</strong> (except clearing bit 8 on no-access leaves below so Linux’s lockless walkers see <code>pte_present() == false</code>), rather than depending on these coincidences. To match the host, the endovisor passes three paging values in <code>BootArgs</code> (alongside <code>smap_enabled</code> for direct user copies; <a href="#host-assumptions-and-operational-boundaries">Host assumptions and operational boundaries</a> lists the required host properties):</p>
-<ul>
-<li><strong><code>pti_enabled</code></strong>: whether Linux uses page-table isolation on this host.</li>
-<li><strong><code>phys_addr_mask</code></strong>: <code>((1ULL &lt;&lt; boot_cpu_data.x86_phys_bits) - 1) &amp; PHYSICAL_PAGE_MASK</code>, the valid physical address bits (<code>12..x86_phys_bits - 1</code>) for present entries, excluding low attribute bits and CPU-reserved upper bits.</li>
-<li><strong><code>pte_pfn_mask</code></strong>: <code>PHYSICAL_PAGE_MASK</code> (bits <code>12..51</code>), matching Linux’s <code>PTE_PFN_MASK</code> for PFN extraction and L1TF inversion.</li>
-</ul>
-<div class="background">
-<p><strong>Linux: page-table isolation (PTI).</strong> To mitigate Meltdown, PTI removes full kernel mappings from user mode’s <code>CR3</code>. Under <code>X86_FEATURE_PTI</code>, Linux allocates two adjacent 4 KiB pages per <code>mm-&gt;pgd</code> on an 8 KiB boundary: the kernel root (<code>root_paddr</code>) and the user root (<code>root_paddr | PAGE_SIZE</code>), which maps only minimal kernel entry code. Both share user slots <code>0..255</code>. Linux’s <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/mm/pti.c#L124"><code>__pti_set_user_pgtbl()</code></a> writes the user root first, then writes the kernel root with <code>_PAGE_NX</code> set on present user entries so the kernel cannot execute user code.</p>
-</div>
-
-<div class="background">
-<p><strong>x86-64: CET shadow stacks and L1TF.</strong> Two hardware rules affect leaf encoding on Linux. On CPUs with CET shadow stacks, hardware treats a present leaf with <code>RW = 0</code> and <code>DIRTY = 1</code> as a shadow-stack page. Linux avoids this by moving <code>_PAGE_DIRTY</code> (bit 6) to software bit <code>_PAGE_SAVED_DIRTY</code> (bit 58, <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/include/asm/pgtable_types.h#L39"><code>arch/x86/include/asm/pgtable_types.h</code></a>) when write-protecting a page. On CPUs vulnerable to L1TF, hardware can speculatively dereference the PFN inside a non-present (<code>PRESENT = 0</code>) PTE. Linux prevents this by inverting the PFN bits within <code>PTE_PFN_MASK</code>.</p>
-</div>
-
-<p>Three rules govern the entries vOSTD writes:</p>
-<ol>
-<li><strong>Upper-level entries (L4 to L2) and PTI roots.</strong> Zero and lock each new child table before publishing it, setting <code>PRESENT | RW | USER | ACCESSED | DIRTY</code> (so Linux’s <code>pmd_bad()</code> accepts L2 entries). For L4 user slots (<code>0..255</code>) under <code>pti_enabled</code>, <strong><code>Release</code>-store the user root (<code>root_paddr | PAGE_SIZE</code>) first without <code>_PAGE_NX</code>, then <code>Release</code>-store the kernel root (<code>root_paddr</code>) with <code>_PAGE_NX</code></strong>; clear both on removal and count each L3 table once in <code>root_nr_children</code>.</li>
-<li><strong>Present 4 KiB leaves (<code>R</code>).</strong> Validate alignment, <code>in_grant(paddr)</code>, and <code>(paddr &amp; !phys_addr_mask) == 0</code>; accept only Writeback (<code>PWT = PCD = PAT = 0</code>) and keep <code>PKEY</code> bits <code>0</code>. Set <code>_PAGE_SPECIAL</code> (bit 9) and clear bit 8 (<code>_PAGE_GLOBAL</code>/<code>_PAGE_PROTNONE</code>), bit 57 (<code>_PAGE_DEVMAP</code>), and <code>AVAIL1</code> (bit 52). For CET, <strong>never write <code>RW = 0, DIRTY = 1</code></strong>: store dirty state in <code>_PAGE_SAVED_DIRTY</code> (bit 58) when <code>!W</code>, move it back to bit 6 when <code>W</code> is restored, and <strong>update leaves in <code>protect_next()</code> via an atomic CAS loop</strong> under the node lock to preserve concurrent hardware <code>ACCESSED</code>/<code>DIRTY</code> <code>0 -&gt; 1</code> updates.</li>
-<li><strong>Non-present leaves (<code>!R</code> / <code>PROT_NONE</code> and <code>UNMAPPING</code>).</strong> Clear both <code>PRESENT</code> and bit 8 (<code>_PAGE_PROTNONE</code>) so Linux’s <code>pte_present()</code> returns <code>false</code> to lockless walkers, mark <code>SOFTW2</code> (bit 10) for <code>!R</code> or <code>SOFTW3</code> (bit 11) for Pass-1 <code>unmap</code>, and <strong>unconditionally invert the PFN with <code>(!phys) &amp; pte_pfn_mask</code></strong> for L1TF safety (decoded with <code>(!raw) &amp; pte_pfn_mask</code>). This replaces the <code>withheld</code> set.</li>
-</ol>
-<p>The table below summarizes vOSTD’s 64-bit encoding for 4 KiB user leaves:</p>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Bit(s)</th><th>Field / Linux name</th><th>Normal <code>R</code> leaf</th><th><code>!R</code> (<code>PROT_NONE</code>) leaf</th><th><code>UNMAPPING</code> (Pass 1)</th></tr>
-</thead>
-<tbody>
-<tr><td><code>0</code></td><td><code>PRESENT</code></td><td><code>1</code></td><td><code>0</code></td><td><code>0</code></td></tr>
-<tr><td><code>1</code></td><td><code>RW</code> (<code>W</code>)</td><td><code>PageFlags::W</code></td><td><code>PageFlags::W</code></td><td><code>0</code></td></tr>
-<tr><td><code>2</code></td><td><code>USER</code></td><td><code>1</code></td><td><code>1</code></td><td><code>0</code></td></tr>
-<tr><td><code>3, 4, 7</code></td><td><code>PWT</code>, <code>PCD</code>, <code>PAT</code></td><td><code>0</code> (Writeback)</td><td><code>0</code></td><td><code>0</code></td></tr>
-<tr><td><code>5</code></td><td><code>ACCESSED</code></td><td><code>PageFlags::ACCESSED</code></td><td><code>PageFlags::ACCESSED</code></td><td><code>0</code></td></tr>
-<tr><td><code>6</code></td><td><code>DIRTY</code></td><td><code>DIRTY &amp;&amp; W</code></td><td><code>DIRTY &amp;&amp; W</code></td><td><code>0</code></td></tr>
-<tr><td><code>8</code></td><td><code>GLOBAL</code> / <code>_PAGE_PROTNONE</code></td><td><code>0</code></td><td><code>0</code></td><td><code>0</code></td></tr>
-<tr><td><code>9</code></td><td><code>SOFTW1</code> / <code>_PAGE_SPECIAL</code></td><td><code>1</code></td><td><code>1</code></td><td><code>0</code></td></tr>
-<tr><td><code>10</code></td><td><code>SOFTW2</code></td><td><code>0</code></td><td><code>1</code></td><td><code>0</code></td></tr>
-<tr><td><code>11</code></td><td><code>SOFTW3</code> / <code>PTE_UNMAPPING</code></td><td><code>0</code></td><td><code>0</code></td><td><code>1</code></td></tr>
-<tr><td><code>12..51</code></td><td>PFN</td><td><code>paddr &amp; phys_addr_mask</code></td><td><code>(!phys) &amp; pte_pfn_mask</code></td><td><code>(!phys) &amp; pte_pfn_mask</code></td></tr>
-<tr><td><code>52</code></td><td><code>AVAIL1</code></td><td><code>0</code> (<code>1</code> reserved for <code>IoMem</code>)</td><td>Preserved</td><td>Preserved</td></tr>
-<tr><td><code>53</code></td><td><code>AVAIL2</code></td><td><code>PageFlags::AVAIL2</code></td><td><code>PageFlags::AVAIL2</code></td><td><code>0</code></td></tr>
-<tr><td><code>54..56, 59..62</code></td><td>Ignored high bits, <code>PKEY</code></td><td><code>0</code></td><td><code>0</code></td><td><code>0</code></td></tr>
-<tr><td><code>57</code></td><td><code>SOFTW4</code> / <code>_PAGE_DEVMAP</code></td><td><code>0</code></td><td><code>0</code></td><td><code>0</code></td></tr>
-<tr><td><code>58</code></td><td><code>SOFTW5</code> / <code>_PAGE_SAVED_DIRTY</code></td><td><code>DIRTY &amp;&amp; !W</code></td><td><code>DIRTY &amp;&amp; !W</code></td><td><code>0</code></td></tr>
-<tr><td><code>63</code></td><td><code>NX</code></td><td><code>!PageFlags::X</code></td><td><code>!PageFlags::X</code></td><td><code>0</code></td></tr>
-</tbody>
-</table>
-</div>
 <h2 id="alternatives-and-tradeoffs-2"><a class="header" href="#alternatives-and-tradeoffs-2">Alternatives and tradeoffs</a></h2>
-<h3 id="comparison-of-alternatives"><a class="header" href="#comparison-of-alternatives">Comparison of alternatives</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Approach</th><th>Benefits</th><th>Costs and limits</th></tr>
+<tr><th style="text-align: left">Dimension</th><th style="text-align: left">Candidate 2A (empty VMA + grant tables)</th><th style="text-align: left">Candidate 2B (static <code>VM_PFNMAP</code> + Linux tables)</th></tr>
 </thead>
 <tbody>
-<tr><td><strong>Keep accepted per-page VMA calls</strong></td><td>Linux owns PTE encoding and PTI dual-root writes; endovisor checks <code>klet_in_grant()</code> per PTE</td><td>64 MiB <code>fork</code> takes 7.85 ms (23x slower than native Linux); keeps <code>mmap_lock</code>, double walks, <code>vm_wait</code>/<code>vm_wake</code>, <code>withheld</code>, and VMA fault overhead</td></tr>
-<tr><td><strong>Batch Linux VMA calls</strong></td><td>Amortizes crossing overhead across large contiguous ranges</td><td>Single-page <code>#PF</code> and copy-on-write stay unbatched; keeps sleeping host locks, <code>vm_wait</code>/<code>vm_wake</code>, the non-sleeping rule, <code>withheld</code>, and <code>vm_create</code> <code>CR3</code> switches</td></tr>
-<tr><td><strong>Direct PTE updates in vOSTD (proposed)</strong></td><td>Eliminates all PTE crossings, <code>VM_PFNMAP</code>, <code>withheld</code>, <code>SpaceRec</code>, <code>vm_wait</code>/<code>vm_wake</code>, <code>klet_space_adopt</code>, <code>copy_regions()</code>, vOSTD’s software RCU layer, and synchronous RCU exit waits</td><td>Shifts PTI dual-root sync, x86 PTE rules, SMAP/validated <code>.ex_table</code> fixups, and async RCU teardown into vOSTD and endovisor; retains empty L1 to L3 tables until space teardown on sparse <code>unmap</code>; adds low-level Linux upgrade audit items</td></tr>
+<tr><td style="text-align: left"><strong>Non-sleeping <code>CursorMut</code></strong></td><td style="text-align: left">Yes (lower tables stay in grant, zero host locks; <strong>A2</strong>)</td><td style="text-align: left">No (table growth sleeps in <code>GFP_PGTABLE_USER</code>; <strong>B3</strong>)</td></tr>
+<tr><td style="text-align: left"><strong>Table quota and teardown</strong></td><td style="text-align: left">Grant-bounded and reusable; explicit 5-step teardown and per-level NMI pools or barriers (<strong>A3</strong>)</td><td style="text-align: left">Outside grant quota; empty tables retained until exit (<strong>B3</strong>); automatic <code>exit_mmap()</code> and Linux PV RCU reclamation</td></tr>
+<tr><td style="text-align: left"><strong>Native <code>PROT_NONE</code> in PTEs</strong></td><td style="text-align: left">Supported with L1TF inversion (or via <code>withheld</code>; <strong>A2</strong>)</td><td style="text-align: left">Blocked (<code>do_numa_page()</code> silent RWX restore / infinite <code>#PF</code> / swap parse; <strong>B1</strong>)</td></tr>
+<tr><td style="text-align: left"><strong>Future 2 MiB / 1 GiB leaves</strong></td><td style="text-align: left">Viable when <code>THP=y</code> and kernel supports huge-page <code>_PAGE_SPECIAL</code> (<strong>C1</strong>)</td><td style="text-align: left">Blocked (<code>pagemap_pmd_range()</code> ignores <code>pmd_special()</code>, <code>THP=n</code> crashes; <strong>B2</strong>)</td></tr>
+<tr><td style="text-align: left"><strong>External host paths &amp; locks</strong></td><td style="text-align: left">Multi-NUMA <code>migrate_to_node()</code> bug + attach <code>uprobes</code>/<code>shstk</code> cleanup (<strong>A1</strong>); zero hot-path locks</td><td style="text-align: left"><code>smaps</code>/<code>numa_maps</code>/<code>pagemap</code>/<code>move_pages(NULL)</code> take <code>ptl</code> (<strong>B4</strong>); <code>page_table_check=on</code> panics (<strong>B5</strong>)</td></tr>
+<tr><td style="text-align: left"><strong>Common invariants &amp; OOM</strong></td><td style="text-align: left">Requires <strong>C1–C3</strong>; <code>oom_badness() == 0</code> requires dedicated <code>memcg</code> (<code>memory.oom.group = 1</code>, <strong>A2</strong>)</td><td style="text-align: left">Requires <strong>C1–C3</strong>; <code>oom_badness()</code> counts only <code>pgtables_bytes</code>, still relies on <code>memcg</code></td></tr>
 </tbody>
 </table>
 </div>
-<h3 id="maintainability-and-linux-upgrade-surface"><a class="header" href="#maintainability-and-linux-upgrade-surface">Maintainability and Linux upgrade surface</a></h3>
-<p>Removing the VMA layer drops dependence on high-level Linux VMA internals (<code>vmf_insert_pfn_prot()</code>, <code>zap_vma_ptes()</code>, <code>VM_PFNMAP</code>, private anonymous inodes, and <code>.fault</code>/<code>.pfn_mkwrite</code>), replacing them with four narrower low-level audit surfaces on kernel upgrades:</p>
-<ol>
-<li><strong>VMA-free page-table walkers.</strong> Re-audit <code>gup_fast_pte_range()</code> check ordering (<code>protnone</code>, <code>devmap</code>, <code>special</code>) and any new lockless <code>mm-&gt;pgd</code> walkers in <code>mm/</code>, <code>arch/x86/</code>, and <code>kernel/events/</code>.</li>
-<li><strong>PTE bit assignments.</strong> Re-verify x86 software and hardware bit positions (<code>_PAGE_SPECIAL</code>, <code>_PAGE_DEVMAP</code>, <code>_PAGE_SAVED_DIRTY</code>, <code>SOFTW2</code>, <code>SOFTW3</code>, and <code>IA32_PAT</code> slots).</li>
-<li><strong>Exception and <code>#PF</code> hook sites.</strong> Re-check the <code>arch/x86</code> trap and fault entry sites (<code>do_user_addr_fault</code>, <code>do_kern_addr_fault</code>, and forwarded traps in <code>traps.c</code>) plus <code>klet_virq_redirect()</code> to ensure user-mode <code>on_exception</code> stays after host safety checks (<code>sanitize_error_code</code>, <code>X86_PF_RSVD</code>, <code>handle_user_split_lock</code>, <code>handle_bus_lock</code>) and before UMIP/IOPL emulation on <code>#GP</code>, kernel-mode <code>on_kernel_fault</code> copy <code>#PF</code> fixups stay after SMAP checks and before <code>faulthandler_disabled()</code>, and virtual interrupts do not interrupt open SMAP windows (<code>X86_EFLAGS_AC</code>) or pending copy-fault records.</li>
-<li><strong>Shell switch and teardown contracts.</strong> Re-verify <code>kernelet_switch_mm()</code>, <code>mmput_async()</code>, <code>call_rcu()</code>/<code>rcu_barrier()</code>, <code>exit_mmap()</code> zero-VMA fast exit, and <code>mm-&gt;owner</code> cleanup under <code>get_mem_cgroup_from_mm()</code>.</li>
-</ol>
-<h3 id="host-assumptions-and-operational-boundaries"><a class="header" href="#host-assumptions-and-operational-boundaries">Host assumptions and operational boundaries</a></h3>
-<p>Writing entries directly gives up a service that Linux used to provide. In the accepted design, Linux’s helpers encode every entry and adapt the encoding to the host: the number of paging levels, the bits the CPU supports, memory encryption, and hypervisor rules for page-table writes. <strong>vOSTD now writes raw entries, so it supports one encoding: standard four-level x86-64 page tables that the kernel may write directly. The endovisor rejects any other host instead of emulating it.</strong> Most hosts qualify, with two notable exceptions. A Linux kernel built with the default <code>CONFIG_X86_5LEVEL=y</code> uses five-level paging on every CPU that supports it, including server processors since Intel Ice Lake and AMD Zen 4, so <strong>such hosts must boot with <code>no5lvl</code>. AMD SEV confidential guests are not supported.</strong></p>
-<p><strong>At module startup, the endovisor checks six host properties and refuses to load if any fails:</strong></p>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Check</th><th>Why vOSTD needs it</th></tr>
-</thead>
-<tbody>
-<tr><td>Four-level paging (<code>pgtable_levels == 4</code>)</td><td>vOSTD walks exactly four levels, with <code>mm-&gt;pgd</code> as L4.</td></tr>
-<tr><td>NX support (<code>__supported_pte_mask &amp; _PAGE_NX</code>)</td><td>vOSTD sets bit 63 on non-executable pages. Without NX, that bit is reserved, and setting it makes the page walk fault.</td></tr>
-<tr><td>No memory encryption (<code>sme_me_mask == 0</code>)</td><td>With AMD SME or SEV, every entry must also carry the encryption bit, which vOSTD does not set.</td></tr>
-<tr><td>Not a Xen PV guest (<code>!xen_pv_domain()</code>)</td><td>Xen PV maps page tables read-only, updates them through hypercalls, and stores machine frame numbers instead of physical ones. Bare metal, KVM, Hyper-V, and Xen HVM or PVH guests allow direct writes.</td></tr>
-<tr><td>PTE inversion on CPUs with L1TF (<code>X86_FEATURE_L1TF_PTEINV</code> when <code>X86_BUG_L1TF</code>)</td><td>vOSTD unconditionally inverts PFNs in non-present entries; on CPUs with <code>X86_BUG_L1TF</code>, requiring <code>X86_FEATURE_L1TF_PTEINV</code> guarantees all boot RAM lies below <code>l1tf_pfn_limit()</code> so inverted PFNs never point into RAM.</td></tr>
-<tr><td>Classic IDT exception entry (<code>!cpu_feature_enabled(X86_FEATURE_FRED)</code>)</td><td>The <code>on_exception</code> and <code>on_kernel_fault</code> hook sites target classic IDT entry handlers rather than <code>CONFIG_X86_FRED</code> dispatch.</td></tr>
-</tbody>
-</table>
-</div>
-<p>The design also assumes 4 KiB user pages (current user mapping entry points create only level-1 leaves). Removing the endovisor’s per-PTE <code>klet_in_grant()</code> check trades one local defense-in-depth layer for direct writes, though because vOSTD already runs in Ring 0 with <code>linear_map_base</code> access, the overall TCB remains identical to bare-metal Asterinas.</p>
-<h2 id="implementation-and-integration-2"><a class="header" href="#implementation-and-integration-2">Implementation and integration</a></h2>
+<p>Across all Layer 3 design options:</p>
 <ul>
-<li><strong>Linux carrier patch.</strong> Keep <code>on_exception</code> (<code>do_user_addr_fault</code>, <code>do_kern_addr_fault</code>, and forwarded traps in <code>traps.c</code>, placing <code>#GP</code> before UMIP/IOPL emulation), <code>kernelet_mm_alloc()</code>, <code>kernelet_switch_mm()</code>, and the <code>flush_tlb_mm_range()</code> export; add <code>on_kernel_fault</code> in <code>do_user_addr_fault()</code> after SMAP checks and before <code>faulthandler_disabled()</code>.</li>
-<li><strong>Endovisor.</strong>
-<ul>
-<li>Enforce the six startup host checks, export <code>pti_enabled</code>, <code>phys_addr_mask</code>, <code>pte_pfn_mask</code>, and <code>smap_enabled</code> in <code>BootArgs</code>, and validate <code>.ex_table</code> offsets strictly inside immutable <code>.text</code> at <code>KLET_KIND_REGISTER</code>.</li>
-<li>Delete <code>VM_PFNMAP</code>, <code>SpaceRec</code>, <code>klet_space_adopt()</code>, and <code>vm_map</code>/<code>vm_protect</code>/<code>vm_unmap</code>/<code>vm_wait</code>/<code>vm_wake</code>; keep <code>c-&gt;blank_mm</code> alive until detach and implement non-sleeping <code>vm_activate</code>, non-sleeping <code>vm_destroy</code> (<code>call_rcu()</code> + ordered <code>rcu_done_seq</code>), <code>vm_create</code> backpressure, and <code>KLET_KILL</code> teardown via <code>rcu_barrier()</code>.</li>
-<li>Store <code>copy_fault</code> in each carrier’s <code>vrec</code>, handle kernel-mode copy <code>#PF</code> fixups (<code>X86_EFLAGS_AC</code> clear + recovery redirect) in <code>on_kernel_fault</code>, block <code>klet_virq_redirect()</code> while <code>AC</code> or <code>copy_fault.pending</code> is set, and let unforwarded traps follow Linux’s normal carrier termination.</li>
+<li><strong>Approach 1 (host-managed baseline):</strong> Requires no new Linux MM assumptions, at the cost of sleepable VMA crossings, range locks, and <code>withheld</code> side tables.</li>
+<li><strong>Lightweight host hooks (intermediate):</strong> Exported Linux PTE/table helpers avoid zero-VMA interactions, at the cost of maintaining custom MM patches across LTS upgrades.</li>
+<li><strong>Approach 2, Candidate 2B:</strong> Automates exit teardown via a static VMA, but remains blocked on non-sleeping table growth, <code>PROT_NONE</code>, huge pages, and external <code>ptl</code> readers (<strong>B1–B5</strong>).</li>
+<li><strong>Approach 2, Candidate 2A (strongest direct-update option):</strong> Meets <code>CursorMut</code>’s non-sleeping contract, bounds page-table memory inside the grant, supports native <code>PROT_NONE</code>, avoids <strong>B1–B5</strong>, and isolates requirements to <strong>C1–C3</strong> and <strong>A1–A3</strong>.</li>
 </ul>
-</li>
-<li><strong>vOSTD and kernel proper.</strong>
-<ul>
-<li>Adapt <code>PageTable</code>/<code>PageTableGuard</code> (<code>Root</code> vs. <code>Lower</code>) to <code>mm-&gt;pgd</code>, allocate L1–L3 tables from the grant only inside <code>map</code>, enforce the Linux-compatible PTE encoding rules (PTI dual roots, <code>_PAGE_SPECIAL</code>, CET <code>_PAGE_SAVED_DIRTY</code>, L1TF PFN inversion, cleared bit 8 on <code>!R</code>, atomic CAS <code>protect_next()</code>), and set <code>UserPtConfig::CAN_PRUNE_SUBTREE = false</code>.</li>
-<li>Replace <code>copy_regions()</code> and vOSTD’s software RCU layer with conditional <code>stac</code>/<code>clac</code> inside the four fallible copy helpers and bounded-chunk <code>retry_image_access()</code> / <code>retry_image_atomic()</code>.</li>
-<li>Route <code>TlbFlusher</code> through <code>vm_flush</code>, implement zero-heap two-pass <code>unmap</code>, call <code>vm_activate</code> before dropping the previous <code>Arc&lt;VmSpace&gt;</code> (and deactivate to <code>0</code> on idle), pre-allocate <code>pending_reclaim</code> in <code>VmSpace::new()</code> for non-sleeping <code>Drop</code> + <code>drain_ready()</code>, and deliver user exceptions through <code>UserEvent::Exception</code>.</li>
-</ul>
-</li>
-<li><strong>Book.</strong> On acceptance, update the seven Accepted Design chapters listed at the top of this proposal. Any future reclaimable-grant design must keep installed lower page-table pages pinned until their host RCU grace period completes.</li>
-</ul>
+<h2 id="validation-and-limitations"><a class="header" href="#validation-and-limitations">Validation and limitations</a></h2>
+<p>Dual-config LLVM 14 static bitcode queries and Linux 6.12 (<code>x86_64</code>, 4-level paging, 4 KiB leaves) source audits established the <code>84</code>-function <code>mm-&gt;pgd</code> taxonomy (<code>35</code> VMA-gated vs. <code>3</code> VMA-bypassing), the <code>449</code> VMA readers once any VMA exists, all <code>12</code> Layer 2 PFN scanner classes, and <strong>C1–C3</strong>, <strong>A1–A3</strong>, and <strong>B1–B5</strong>. Five critical issues surfaced solely from static analysis: <code>migrate_to_node()</code>’s empty-tree <code>NULL</code> dereference (<strong>A1</strong>), cross-level page-table reuse loops in NMI <code>perf_get_pgtable_size()</code> (<strong>A3</strong>), <code>THP=n</code> fallbacks for <code>pmd_special()</code>/<code>pud_special()</code> (<strong>C1</strong>), the prototype grant allocator’s speculative <code>folio_try_get()</code> <code>memcg</code> leak (<strong>C3</strong>), and Candidate 2B’s <code>do_numa_page()</code> / <code>pagemap_pmd_range()</code> conflicts (<strong>B1–B2</strong>).</p>
+<p>Key limitations remain outside static scope: unresolved indirect calls and boot-time code patching (<code>ALTERNATIVE</code>/<code>static_call</code>), runtime concurrency races across active/NMI/paravirtualized CPUs, drift across Linux 6.1 and 6.6 LTS releases, and comparative end-to-end benchmarks measuring whether Candidate 2A outweighs Approach 1’s crossings in practice.</p>
 <h2 id="open-questions-2"><a class="header" href="#open-questions-2">Open questions</a></h2>
 <ol>
-<li><strong>Long-lived sparse <code>unmap</code> memory pressure.</strong> Should we keep “free lower tables only on <code>VmSpace</code> drop” strictly as the baseline, or add a low-watermark batched pruning pass (detaching empty tables, running one <code>freed_tables = true</code> flush plus <code>call_rcu()</code> / <code>rcu_done_seq</code> reclamation) if sparse workloads exhaust grant memory? Any batched pruning pass must re-introduce <code>stray</code>-node locking/retry handling in cursors before freeing detached tables.</li>
-<li><strong>Per-sandbox address-space cap without <code>SpaceRec</code>.</strong> Once <code>SpaceRec</code> and the 64-space limit are removed, <code>mm_struct</code> shells remain memcg-accounted and <code>vm_create</code> enforces <code>rcu_barrier()</code> backpressure on queued teardown entries. Should the endovisor still enforce a configurable per-sandbox <code>mm_struct</code> cap to limit kernel-memory consumption from live spaces?</li>
-<li><strong>Future 2 MiB user huge pages.</strong> Current user mapping entrypoints (<code>UFrame</code> and <code>MappedIoMem</code>) create only 4 KiB user pages (<code>level == 1</code>). If Asterinas enables 2 MiB user mappings, we will need PMD-level <code>_PAGE_SPECIAL</code> verification in Linux’s <code>gup_fast_pmd_range()</code>, L2 <code>PAT_LARGE</code> (bit 12) handling, <code>flush_tlb_mm_range(..., stride_shift = PMD_SHIFT)</code>, and <code>SOFTW2</code> decoding at level 2.</li>
-<li><strong>Validation of lockless walker safety (KASAN / perf).</strong> The proposal relies on correct <code>_PAGE_SPECIAL</code> encoding, lack of freed page-table reuse, and host RCU completion ordering (<code>rcu_done_seq</code> / <code>rcu_barrier()</code>) before lower-table reclamation, which awaits hardened-prototype KASAN and perf sampling results before moving to acceptance.</li>
+<li><strong>Multi-NUMA <code>migrate_to_node()</code> (A1):</strong> Carry a 1-line <code>if (!vma)</code> guard in the kernel patchset (and upstream it), or require single-NUMA / no-migration deployment on unpatched hosts?</li>
+<li><strong>Per-page lower-table reuse in Candidate 2A (A3):</strong> Keep strictly per-level segregated pools (<code>P4D</code>/<code>PUD</code>/<code>PMD</code>/<code>PTE</code>), retain empty tables until <code>VmSpace</code> teardown, or invoke RCU/IPI barriers per unlinked table?</li>
+<li><strong>Prototype grant <code>memcg</code> leak (C3):</strong> Fix <code>prototype/linux/endovisor/sandbox.c</code> with <code>__GFP_COMP</code> (<code>folio_alloc</code>) or call <code>split_page()</code> after <code>alloc_pages()</code>?</li>
+<li><strong>Future huge pages and 5-level paging (C1):</strong> Stay 4 KiB-only across LTS releases, or enable 2 MiB / 1 GiB leaves conditionally where <code>THP=y</code> and huge <code>_PAGE_SPECIAL</code> support hold?</li>
 </ol>
 <h2 id="decision-and-follow-up-2"><a class="header" href="#decision-and-follow-up-2">Decision and follow-up</a></h2>
-<p>Pending section-by-section review, hardening implementation in the prototype, and KASAN/perf validation results.</p>
+<p>Pending review. Accepted Design chapters and <code>prototype/</code> remain unchanged until the open architectural questions and the two concrete defects (<strong>A1</strong> <code>migrate_to_node()</code> and <strong>C3</strong> <code>sandbox.c</code> grant allocation) are resolved, and any runtime verification or performance evaluation justifies replacing Approach 1.</p>
 
                     </main>
 

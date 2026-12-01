@@ -1,0 +1,415 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>2026-11-28 Linux shared-resource invariants and contract verification - Building Kernelets on Linux</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="The accepted design and implementation of kernelets on Linux, with proposals for their evolution">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-2459343d.css">
+        <link rel="stylesheet" href="../css/chrome-ae938929.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../assets/book-46594365.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-e9c14b95.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-6a98720e.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Building Kernelets on Linux</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="2026-11-28-linux-shared-resource-invariants-and-contract-verification"><a class="header" href="#2026-11-28-linux-shared-resource-invariants-and-contract-verification">2026-11-28 Linux shared-resource invariants and contract verification</a></h1>
+<ul>
+<li>Status: Draft</li>
+<li>Author(s): Plucky923</li>
+<li>Discussion: Static Linux 6.12 (<code>x86_64</code>) invariant analysis comparing host-managed VMA page-table updates against direct <code>vOSTD</code> page-table writes.</li>
+<li>Affected chapters: <a href="../accepted-design/carrier-hooks.html">Carrier hooks and patch overview</a>, <a href="../accepted-design/carriers.html">Carriers</a>, <a href="../accepted-design/two-stacks.html">Two stacks</a>, <a href="../accepted-design/into-user-mode-and-back.html">Into user mode and back</a>, <a href="../accepted-design/stopping-a-kernelet.html">Stopping a kernelet</a>, <a href="../accepted-design/tenant-memory-on-linux-page-tables.html">Tenant memory on Linux’s page tables</a>, and <a href="../accepted-design/what-vostd-adds-on-top.html">What vOSTD adds on top</a> (related proposals: <em>2026-11-13 Direct page-table updates in vOSTD</em> and <em>2026-11-16 Principles of API virtualization</em>).</li>
+<li>Implementation or experiments: Static discovery and source audits on Linux 6.12 (<code>x86_64</code>) are complete for Layer 3 low-half page tables (4-level paging, 4 KiB leaves) and Layer 2 physical frames; runtime verification, cross-LTS checks, and comparative benchmarks have not been performed.</li>
+</ul>
+<h2 id="summary"><a class="header" href="#summary">Summary</a></h2>
+<p>This proposal contrasts <strong>Approach 1</strong> (the accepted design’s host-managed VMA page-table updates) against <strong>Approach 2</strong> (direct page-table writes by trusted <code>vOSTD</code>) by mapping the kernel invariants broken or required when bypassing Linux’s VMA APIs. Within Approach 2, a Linux 6.12 (<code>x86_64</code>) static audit compares two architectural realizations: <strong>Candidate 2A</strong> (an empty Linux VMA tree paired with grant-owned lower page-table pages) and <strong>Candidate 2B</strong> (a single static <code>VM_PFNMAP</code> placeholder VMA with Linux-owned lower tables).</p>
+<p>Static evidence establishes why Candidate 2A satisfies OSTD’s non-sleeping <code>CursorMut</code> contract while Candidate 2B hits five hard Linux conflicts (<strong>B1–B5</strong>), and surfaces two concrete defects that must be resolved before adoption: a multi-NUMA <code>NULL</code> dereference in Linux’s <code>migrate_to_node()</code> on empty VMA trees and a high-order non-compound <code>GFP_KERNEL_ACCOUNT</code> <code>memcg</code> quota leak in the prototype grant allocator. Accepted Design and <code>prototype/</code> remain unchanged pending review and defect resolution.</p>
+<h2 id="problem-and-motivation"><a class="header" href="#problem-and-motivation">Problem and motivation</a></h2>
+<h3 id="why-the-accepted-design-clashes-with-ostds-memory-interface"><a class="header" href="#why-the-accepted-design-clashes-with-ostds-memory-interface">Why the accepted design clashes with OSTD’s memory interface</a></h3>
+<p>Without hardware virtualization, a kernelet runs inside Linux’s kernel address space on Linux carrier threads. Asterinas’s kernel proper manages address regions, demand paging, and copy-on-write above OSTD’s page-table cursor, <code>CursorMut</code> (<code>map</code>, <code>unmap</code>, <code>protect_next</code>, <code>query</code>, including <code>PROT_NONE</code>), backed by a <strong>grant</strong> (the fixed block of physical RAM frames Linux allocates to a sandbox at startup).</p>
+<div class="background">
+<p><strong>Linux: <code>struct mm_struct</code>, VMAs, and <code>VM_PFNMAP</code>.</strong> Each process’s <code>struct mm_struct</code> pairs a tree of virtual memory areas (<code>mm_mt</code>, guarded by the sleepable <code>mmap_lock</code>) with its top-level page-table root (<code>pgd</code>). Each VMA (<code>struct vm_area_struct</code>) tracks one user address range, its permissions, and its fault or cleanup callbacks. Marking a VMA <code>VM_PFNMAP</code> (paired with <code>_PAGE_SPECIAL</code> leaf PTEs on <code>x86_64</code>) tells Linux not to reference-count, swap, or migrate mapped physical frames through that VMA.</p>
+</div>
+
+<p>In the <a href="../accepted-design/tenant-memory-on-linux-page-tables.html">accepted design</a>, <code>vOSTD</code> serves <code>query</code> from the page table and a software <code>withheld</code> set, while <code>map</code>, <code>unmap</code>, and <code>protect_next</code> cross into the endovisor to edit a full-range <code>VM_PFNMAP</code> VMA through Linux’s exported helpers. Three architectural tensions follow:</p>
+<ul>
+<li><strong>Non-sleeping cursors vs. sleepable VMA helpers:</strong> OSTD permits callers to hold spin locks or disable interrupts around <code>CursorMut</code>, whereas Linux’s <code>mmap_lock</code>, <code>vmf_insert_pfn_prot()</code>, and <code>zap_vma_ptes()</code> can sleep. <code>vOSTD</code> must therefore add a sleepable range lock for contending cursors and defer <code>VmSpace::drop()</code> onto a retire list (<a href="../accepted-design/what-vostd-adds-on-top.html#the-range-lock">What vOSTD adds on top</a>).</li>
+<li><strong>Measured host-crossing cost:</strong> In five-boot VM medians (<em>Direct page-table updates in vOSTD</em>), single-page <code>CursorMut::map()</code> (<code>map_single</code>) takes 447 cycles (140 ns, 43% of a native Linux anonymous fault), and prototype <code>fork_64m</code> takes 7.85 ms versus 0.337 ms for native Linux <code>fork()</code> over 64 MiB (<code>16,384</code> private 4 KiB pages with <code>MADV_NOHUGEPAGE</code>; the two runs differ in frame layout and scope, so end-to-end benchmarks remain necessary). Batching amortizes bulk <code>munmap</code> while leaving per-fault crossings and sleeping locks intact.</li>
+<li><strong>Trust boundary:</strong> Under direct writes, per-mapping grant checks move from the endovisor into <strong>trusted, operator-compiled <code>vOSTD</code></strong> (the same <a href="../accepted-design/why-a-kernel-of-your-own.html#the-same-kernel-a-different-framework">framekernel trust boundary</a> that prevents safe kernel-proper Rust from forging physical addresses), while Linux keeps whole-sandbox quotas and reclamation at the grant boundary.</li>
+</ul>
+<h3 id="why-bypassing-linuxs-vma-apis-requires-systematic-analysis"><a class="header" href="#why-bypassing-linuxs-vma-apis-requires-systematic-analysis">Why bypassing Linux’s VMA APIs requires systematic analysis</a></h3>
+<p>Writing page tables directly eliminates sleepable VMA calls on hot paths, but exposes shared kernel state along four axes:</p>
+<ul>
+<li><strong>Hidden host paths:</strong> Unrelated subsystems (<code>/proc</code>, <code>perf</code>, memory compaction, memory-failure handling) reach user page tables or physical frames outside standard mapping APIs.</li>
+<li><strong>Unwritten software rules on hardware bits:</strong> Entries valid to the CPU MMU can violate Linux kernel invariants and trigger silent permission restoration, in-place entry clearing, or NMI loops.</li>
+<li><strong>Concurrency and asynchronous events:</strong> Multicore TLBs, lockless/NMI page-table walkers, and <code>SIGKILL</code> overlap page-table edits and teardown.</li>
+<li><strong>Configuration and LTS drift:</strong> Internal Linux MM paths carry no stability guarantees across <code>.config</code> changes or LTS kernel upgrades.</li>
+</ul>
+<h2 id="proposed-change"><a class="header" href="#proposed-change">Proposed change</a></h2>
+<h3 id="how-linux-memory-is-organized-and-where-kernelet-fits"><a class="header" href="#how-linux-memory-is-organized-and-where-kernelet-fits">How Linux memory is organized and where Kernelet fits</a></h3>
+<p>Linux’s memory subsystem separates into four strictly layered bands, with <strong>Kernelet (<code>vOSTD</code>)</strong> and <strong>three Linux host access paths</strong> interacting on the shared middle layers:</p>
+<pre class="mermaid">flowchart TB
+    subgraph L4["Layer 4: Callers (Kernelet &amp; Linux Host Subsystems)"]
+        VOS["Kernelet (vOSTD)&lt;br/&gt;CursorMut"]
+        H1["Host VMA callers&lt;br/&gt;(faults, /proc, exit_mmap)"]
+        H2["Host VMA-bypassing paths&lt;br/&gt;(gup_fast, perf, ptdump, CR3)"]
+        H3["Host PFN scanners&lt;br/&gt;(compaction, hotplug, MCE)"]
+    end
+
+    subgraph L3["Layer 3: Virtual Address Space (struct mm_struct)"]
+        VMA["VMA tree (mm-&gt;mm_mt)"]
+        PT["Page tables (mm-&gt;pgd -&gt; PUD / PMD / PTE)"]
+        VMA --&gt; PT
+    end
+
+    subgraph L2["Layer 2: Physical Memory Management"]
+        L2M["Allocator, memcg, struct page &amp; sandbox grant"]
+    end
+
+    subgraph L1["Layer 1: Hardware"]
+        L1H["CPU MMU / TLB (CR3, PCID, PTI) &amp; Physical RAM (PFNs, PAT)"]
+    end
+
+    VOS -- "Approach 1" --&gt; VMA
+    VOS == "Approach 2 (direct)" ==&gt; PT
+
+    H1 -- "Path 1" --&gt; VMA
+    H2 -. "Path 2: bypasses VMA" .-&gt; PT
+    H3 -. "Path 3: bypasses mm_struct" .-&gt; L2M
+
+    PT -- "table &amp; leaf frames" --&gt; L2M
+    PT -- "MMU walk" --&gt; L1H
+    L2M -- "RAM frames" --&gt; L1H
+</pre>
+
+<p>The diagram highlights the core tradeoff between the two approaches:</p>
+<ul>
+<li><strong>Approach 1 (Host-managed, accepted baseline):</strong> <code>vOSTD</code> updates user mappings through Linux’s VMA helpers (sharing <strong>Path 1</strong> with normal host callers). Linux remains in full control of page tables, at the cost of host crossings and sleepable VMA locks.</li>
+<li><strong>Approach 2 (Direct writes by <code>vOSTD</code>):</strong> <code>vOSTD</code> writes user page-table entries directly to avoid VMA locks. Even when VMAs are bypassed or absent, Linux still reaches the same shared state through <strong>Path 2</strong> (VMA-bypassing walkers and <code>CR3</code> accesses at Layer 3) and <strong>Path 3</strong> (direct PFN/<code>struct page</code> scanners at Layer 2).</li>
+</ul>
+<p>Across the four layers, responsibility splits cleanly between what Linux always retains and what Kernelet must uphold:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Layer</th><th style="text-align: left">What Linux keeps</th><th style="text-align: left">What Kernelet (<code>vOSTD</code>) does or must uphold</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Layer 4: Callers</strong></td><td style="text-align: left">All host subsystems remain active along Paths 1–3.</td><td style="text-align: left">Drives <code>CursorMut</code> updates while tolerating concurrent host activity on Paths 1–3.</td></tr>
+<tr><td style="text-align: left"><strong>Layer 3: Virtual address space</strong></td><td style="text-align: left">Owns <code>mm_struct</code>, the top-level root <code>mm-&gt;pgd</code>, and the shared kernel high half.</td><td style="text-align: left"><strong>Design choice:</strong> edits low-half user mappings via Linux VMA helpers (Approach 1) or writes low-half entries directly (Approach 2).</td></tr>
+<tr><td style="text-align: left"><strong>Layer 2: Physical memory</strong></td><td style="text-align: left">Owns global allocation, <code>memcg</code> quotas, <code>struct page</code> metadata, and whole-grant reclamation.</td><td style="text-align: left">Subdivides the sandbox grant into tenant frames (and lower page tables when self-managed) without altering <code>struct page</code>.</td></tr>
+<tr><td style="text-align: left"><strong>Layer 1: Hardware</strong></td><td style="text-align: left">Controls <code>CR3</code> switching, interrupts, PCID/PTI setup, and direct-map cache attributes.</td><td style="text-align: left">Keeps page-table entry bits valid for Linux’s hardware configuration and coordinates TLB flushes.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The rest of this proposal audits Approach 2 for <strong>4-level paging with 4 KiB leaf mappings</strong> on Linux 6.12 (<code>x86_64</code>).</p>
+<h3 id="static-audit-mapping-linuxs-three-access-paths"><a class="header" href="#static-audit-mapping-linuxs-three-access-paths">Static audit: mapping Linux’s three access paths</a></h3>
+<p>Before choosing a Layer 3 design, static call-graph and source audits on Linux 6.12 (<code>x86_64</code>) map the concrete kernel entry points behind Paths 1–3 and show what keeping or removing VMAs actually blocks.</p>
+<h4 id="path-1-vma-gated-paths-mm-mm_mt"><a class="header" href="#path-1-vma-gated-paths-mm-mm_mt">Path 1: VMA-gated paths (<code>mm-&gt;mm_mt</code>)</a></h4>
+<p>Across the entire kernel, <code>84</code> distinct functions access <code>mm-&gt;pgd</code>. Excluding <code>45</code> functions limited to kernel high-half synchronization, <code>init_mm</code>, EFI, <code>CR3</code> loads, top-level <code>pgd</code> lifecycle, or per-process <code>LDT</code>, plus <code>1</code> <a href="https://elixir.bootlin.com/linux/v6.12/source/drivers/iommu/iommu-sva.c#L27"><code>iommu-sva</code></a> path and <code>13</code> driver callbacks that remain unreachable while carrier <code>mm</code>s bind no external devices, only <code>38</code> functions reach low-half user page tables.</p>
+<p>Of those <code>38</code> functions, <code>35</code> are VMA-gated (<code>exit_mmap()</code>, <code>dup_mmap()</code>, <code>mprotect</code>, <code>/proc/&lt;pid&gt;/smaps</code>, <code>ptrace</code>, and peers): they query <code>mm-&gt;mm_mt</code> first and return immediately when no VMA covers the address. Leaving <code>mm-&gt;mm_mt</code> empty also keeps file and anonymous reverse maps empty and silences <code>KSM</code> and multi-gen LRU (with one verified Linux 6.12 kernel bug in <code>migrate_to_node()</code>, analyzed in <strong>A1</strong>).</p>
+<p>Conversely, once <em>any</em> VMA exists, <code>449</code> core functions across <code>79</code> files read <code>vm_area_struct</code> directly without a single central gate. Even with <code>VM_PFNMAP</code>, several <code>/proc</code> and migration paths still traverse page tables under internal PTE locks (<code>ptl</code>), and <code>exit_mmap()</code> frees page tables before invoking <code>vm_ops-&gt;close()</code>.</p>
+<p><em>Simplified from Linux v6.12 <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/mmap.c#L1910"><code>mm/mmap.c</code></a>, <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L1795"><code>mm/memory.c</code></a>, and <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/gup.c#L3302"><code>mm/gup.c</code></a>: <code>exit_mmap</code>, <code>unmap_page_range</code>, and <code>gup_fast_pgd_range</code>.</em></p>
+<pre><code class="language-c">// Path 1 (VMA-gated): `exit_mmap()` checks `mm_mt` before descending into low-half tables.
+vma = vma_next(&amp;vmi);
+if (!vma)
+	goto destroy;
+...
+pgd = pgd_offset(vma-&gt;vm_mm, addr); // reached only with a non-NULL `vma`
+
+// Path 2 (VMA-bypassing): `gup_fast_pgd_range()` reads `mm-&gt;pgd` directly with IRQs off and no `vma`.
+pgdp = pgd_offset(current-&gt;mm, addr);
+pgd_t pgd = READ_ONCE(*pgdp);
+</code></pre>
+<h4 id="path-2-vma-bypassing-mm-pgd-walks-and-cr3-paths"><a class="header" href="#path-2-vma-bypassing-mm-pgd-walks-and-cr3-paths">Path 2: VMA-bypassing <code>mm-&gt;pgd</code> walks and <code>CR3</code> paths</a></h4>
+<p>Even with <code>0</code> VMAs, two groups of host paths still reach Layer 3 page tables or user addresses:</p>
+<ul>
+<li><strong>VMA-bypassing <code>mm-&gt;pgd</code> walkers (<code>3</code> core functions):</strong> <code>gup_fast</code> (including <code>perf_virt_to_phys()</code>), <code>perf_get_pgtable_size()</code> (IRQ/NMI context), and <code>ptdump</code> (root debugfs inspection of <code>current-&gt;mm</code>).</li>
+<li><strong><code>CR3</code>-driven hardware and diagnostic paths:</strong> Remote kernel threads holding an old <code>CR3</code> (<code>lazy-TLB</code>, which must be evicted before reclaiming lower tables), read-only crash diagnostics (<code>dump_pagetable()</code>, <code>show_fault_oops()</code>, <code>SEV-SNP</code> dump), and host user-memory accesses via carrier thread hooks, async <code>perf</code> sampling, or hardware exception fixups (bounded by <strong>C2</strong>).</li>
+</ul>
+<p>On <code>!xen_pv_domain()</code> hosts, global <code>pgd_list</code> walks synchronize only the kernel high half (<code>0</code> low-half touches).</p>
+<h4 id="path-3-direct-pfn--struct-page-scanners-layer-2"><a class="header" href="#path-3-direct-pfn--struct-page-scanners-layer-2">Path 3: Direct PFN / <code>struct page</code> scanners (Layer 2)</a></h4>
+<p>Independently of <code>struct mm_struct</code>, <code>12</code> classes of Layer 2 scanners walk physical frame numbers and <code>struct page</code> metadata directly (compaction, pageblock isolation/CMA, memory hotplug, <code>memory_failure</code>/MCE, <code>/proc/kpage*</code>, <code>split_huge_pages_all</code>, and peers; governed by <strong>C3</strong>).</p>
+<p>Taken together, Paths 2 and 3 define the shared baseline invariants required under any direct-write design (<strong>C1–C3</strong>), while Path 1’s sharp divide (<code>0</code> VMAs silencing VMA-gated walkers vs. a single VMA exposing <code>449</code> readers) drives the split between two Layer 3 candidates.</p>
+<h3 id="approach-2s-two-layer-3-candidates"><a class="header" href="#approach-2s-two-layer-3-candidates">Approach 2’s two Layer 3 candidates</a></h3>
+<p>Because Approach 2 avoids sleepable <code>mmap_write_lock</code> by keeping <code>mm-&gt;mm_mt</code> static after setup, two clean designs exist for Layer 3 lower tables (calling Linux’s <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L446"><code>__pte_alloc()</code></a> on an empty VMA tree would bring sleepable outside-grant allocation without gaining <code>exit_mmap()</code> cleanup):</p>
+<ul>
+<li><strong>Candidate 2A (empty VMA tree + grant-owned lower tables):</strong> <code>mm-&gt;mm_mt</code> stays permanently empty (<code>0</code> VMAs), while <code>vOSTD</code> allocates lower 4 KiB <code>PUD</code>/<code>PMD</code>/<code>PTE</code> tables from the sandbox grant and writes leaf <code>PTE</code>s directly.</li>
+<li><strong>Candidate 2B (static <code>VM_PFNMAP</code> VMA + Linux-owned lower tables):</strong> <code>mm-&gt;mm_mt</code> holds one never-modified <code>VM_PFNMAP</code> placeholder VMA, Linux allocates and frees lower tables (<code>exit_mmap()</code> -&gt; <code>free_pgtables()</code>), and <code>vOSTD</code> writes leaf <code>PTE</code>s directly.</li>
+</ul>
+<h3 id="key-linux-612-invariants"><a class="header" href="#key-linux-612-invariants">Key Linux 6.12 invariants</a></h3>
+<div class="background">
+<p><strong>x86-64: non-leaf <code>_PAGE_DIRTY</code> and <code>PTI</code> dual roots.</strong> Hardware ignores <code>_PAGE_DIRTY</code> on non-leaf page-table entries (<code>PGD</code>/<code>PUD</code>/<code>PMD</code>), yet Linux’s <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/include/asm/pgtable.h#L1099"><code>pmd_bad()</code></a> rejects any non-leaf PMD that lacks it. Under Page Table Isolation (<code>PTI</code>), <code>mm-&gt;pgd</code> is an 8 KiB-aligned kernel/user pair (<a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/mm/pti.c#L124"><code>__pti_set_user_pgtbl()</code></a>), requiring top-level low-half updates and clears to mirror cleanly across both roots.</p>
+</div>
+
+<h4 id="common-invariants-required-by-both-candidates-c1c3"><a class="header" href="#common-invariants-required-by-both-candidates-c1c3">Common invariants required by both candidates (C1–C3)</a></h4>
+<ul>
+<li><strong>C1 (Page-table entry format, atomicity, and PTI dual roots):</strong> Present 4 KiB leaf <code>PTE</code>s must carry <code>_PAGE_SPECIAL</code>, keep Write-Back PAT attributes, respect host capability/physical-address masks (with active NX and inactive memory encryption in round 1), and clear unexpected software flags (<code>_PAGE_GLOBAL</code>, devmap, userfaultfd/soft-dirty). All leaf accesses must use aligned 64-bit atomics rather than volatile reads: permission downgrades must preserve hardware Accessed/Dirty bits via CAS and fold dirty state away from the CET shadow-stack bit, while non-zero non-present leaves must apply Linux’s L1TF PFN bit inversion below <code>MAX_PA / 2</code> (<a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/kernel/cpu/bugs.c#L2476"><code>l1tf_pfn_limit()</code></a>). Non-leaf directories must match <code>_KERNPG_TABLE</code> (including <code>_PAGE_DIRTY</code>), publish new child tables after a write barrier, and update both PTI roots consistently. For future 2 MiB / 1 GiB mappings, note that <code>pmd_special()</code>/<code>pud_special()</code> fall back to <code>false</code> when <code>CONFIG_TRANSPARENT_HUGEPAGE=n</code> (<a href="https://elixir.bootlin.com/linux/v6.12/source/include/linux/mm.h#L2690"><code>include/linux/mm.h</code></a>).</li>
+<li><strong>C2 (VMA-bypassing walkers, <code>CR3</code> gating, and TLB/RCU ordering):</strong> Under <strong>C1</strong>, <code>gup_fast</code> exits cleanly on <code>_PAGE_SPECIAL</code>, <a href="https://elixir.bootlin.com/linux/v6.12/source/kernel/events/core.c#L7700"><code>perf_get_pgtable_size()</code></a> avoids NMI infinite <code>pmd_bad()</code> retry loops, and <code>ptdump</code> does not clear valid entries. Hosts must exclude Xen PV, keep IOMMU SVA unbound, clear carrier thread hooks, route normal <code>#PF</code>s via <code>on_exception</code>, and keep extra hardware exception paths (such as UMIP/IOPL) inert. Permission downgrades and unmaps must update PTEs atomically and then invoke <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/mm/tlb.c#L995"><code>flush_tlb_mm_range()</code></a> in IRQ-enabled task context so PCID generation counters (<code>tlb_gen</code>) advance across active and PTI CPUs. Before reclaiming detached lower tables or reusing freed frames, callers must combine <code>freed_tables = true</code> (evicting remote <code>lazy-TLB</code> CPUs) with an explicit RCU/IPI barrier to wait out in-flight lockless/NMI walkers and <code>vOSTD</code> readers, because <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/kernel/kvm.c#L650"><code>kvm_flush_tlb_multi()</code></a> under <code>CONFIG_PARAVIRT=y</code> omits IPIs to preempted vCPUs.</li>
+<li><strong>C3 (Layer 2 physical frames and grant allocator integrity):</strong> Static audits identify <code>12</code> Layer 2 PFN/<code>struct page</code> paths bypassing <code>mm_struct</code> (compaction, pageblock isolation/CMA, memory hotplug, <code>memory_failure</code>/MCE, <code>/proc/kpage*</code>/<code>/proc/kcore</code>/<code>pagetypeinfo</code>, <code>page_owner</code>, <code>page_idle</code>, DAMON, debugfs <code>split_huge_pages_all</code>, hibernate, <code>kmemleak</code>, and free/page-table checks). Grants must remain unmovable (no <code>__GFP_MOVABLE</code>), leaving <code>struct page</code> metadata host-owned; only <code>3</code> runtime sites inspect <code>PGTY_table</code>, avoiding Layer 2 conflicts for Candidate 2A’s grant-backed tables. <strong>Prototype defect found:</strong> <code>prototype/linux/endovisor/sandbox.c</code> currently allocates high-order non-compound grants (<code>GFP_KERNEL_ACCOUNT</code> without <code>__GFP_COMP</code>). If <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/huge_memory.c#L3849"><code>split_huge_pages_all()</code></a> or hotplug migration takes a speculative <code>folio_try_get()</code> on the head page concurrently with <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/page_alloc.c#L4831"><code>__free_pages()</code></a>, tail pages free without uncharging <code>memcg_data</code> while <code>folio_put()</code> frees only the head page at order 0, permanently leaking <code>(1 &lt;&lt; order) - 1</code> pages of <code>memcg</code> quota and causing cross-pageblock <code>has_unmovable_pages()</code> false negatives. Using <code>__GFP_COMP</code> or <code>split_page()</code> eliminates this defect.</li>
+</ul>
+<h4 id="candidate-2a-unique-invariants-a1a3"><a class="header" href="#candidate-2a-unique-invariants-a1a3">Candidate 2A unique invariants (A1–A3)</a></h4>
+<ul>
+<li><strong>A1 (Empty VMA preservation, attach cleanup, IA32 ban, and <code>migrate_to_node()</code> bug):</strong> Maintain <code>0</code> VMAs from attach through exit by blocking explicit mapping/<code>clone</code>/<code>execve</code>/<code>ioctl</code> syscalls, clearing inherited <a href="https://elixir.bootlin.com/linux/v6.12/source/kernel/events/uprobes.c#L1834"><code>uprobes</code> <code>dup_xol_work()</code></a> <code>task_work</code> and CET <a href="https://elixir.bootlin.com/linux/v6.12/source/arch/x86/kernel/shstk.c#L194"><code>shstk_alloc_thread_stack()</code></a> state on attach, and keeping IA32 compatibility entry unreachable (its early syscall path reads <code>context.vdso</code> before sandbox hooks run). <strong>Verified Linux 6.12 kernel bug:</strong> <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/mempolicy.c#L1082"><code>migrate_to_node()</code></a> dereferences <code>find_vma(mm, 0)-&gt;vm_start</code> without a <code>NULL</code> check on multi-NUMA hosts; unpatched deployments must restrict to single-NUMA / no external migration, or apply a 1-line <code>if (!vma)</code> guard.</li>
+<li><strong>A2 (Non-sleeping <code>CursorMut</code>, <code>PROT_NONE</code>, and OOM isolation):</strong> Eliminate sleepable host allocation and locks across <code>CursorMut::{map,protect_next,unmap}</code>. <code>PROT_NONE</code> can use either an out-of-table <code>withheld</code> set with zeroed PTEs or PFN-bearing non-present PTEs with L1TF inversion (explicitly guarding any retained direct-map user copies). Because <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/oom_kill.c#L202"><code>oom_badness()</code></a> scores empty-VMA processes at <code>0</code>, deploy each sandbox inside a dedicated cgroup v2 <code>memcg</code> (<code>CONFIG_MEMCG=y</code>, <code>cgroup.memory=nokmem</code> unset) enforcing <code>memory.max</code> and <code>memory.oom.group = 1</code>.</li>
+<li><strong>A3 (Five-step teardown, <code>mm-&gt;owner</code>, and per-level NMI table pools):</strong> Because carrier death (<code>exit_mm()</code>) and external <code>/proc</code> <code>mm_users</code> pins can outlive the kernelet, retire <code>VmSpace</code> in sleeping IRQ-enabled task context across five ordered steps: (1) halt edits and carrier re-attach; (2) take <code>mmap_write_lock</code> (excluding <code>ptdump</code>) and clear low-half roots across both PTI tables; (3) flush TLBs with <code>freed_tables = true</code>; (4) complete <strong>C2</strong> lockless/NMI/RCU barriers; (5) clear <code>mm-&gt;owner</code> plus <code>synchronize_rcu()</code>, set <code>MMF_OOM_SKIP</code> (skipped by <code>exit_mmap()</code> on empty trees), drop <code>mm</code> safely outside IRQ context, and release frames/tables. Keep empty lower tables until teardown or reclaim safely under directory + <strong>C2</strong> barriers; <strong>any reuse pool during sandbox lifetime must segregate pages strictly by level (<code>P4D</code>/<code>PUD</code>/<code>PMD</code>/<code>PTE</code>)</strong> so an NMI <code>perf_get_pgtable_size()</code> reader never mistakes a reused leaf PTE page for a PMD directory.</li>
+</ul>
+<h4 id="candidate-2b-unique-invariants-and-hard-constraints-b1b5"><a class="header" href="#candidate-2b-unique-invariants-and-hard-constraints-b1b5">Candidate 2B unique invariants and hard constraints (B1–B5)</a></h4>
+<p>Configuring one static <code>VM_PFNMAP | VM_IO | VM_DONTDUMP | VM_DONTCOPY | VM_SHARED</code> placeholder VMA (with a virtual device <code>vm_file</code>, <code>vm_ops-&gt;access = NULL</code>, and <code>vm_ops-&gt;pfn_mkwrite</code>) suppresses most Linux walkers (<code>oom_reaper</code>, <code>ptrace</code>/mem, <code>migrate_pages</code>, <code>khugepaged</code>, <code>ksm</code>, <code>mlock</code>, <code>uprobes</code>) and automates <code>exit_mmap()</code> teardown. Without modifying core Linux MM, however, Candidate 2B hits five hard constraints:</p>
+<ul>
+<li><strong>B1 (<code>PROT_NONE</code> isolation break and infinite fault loop):</strong> Non-present non-zero PTEs trigger swap-entry parsing in <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L1613"><code>zap_pte_range()</code></a> and <code>/proc</code> readers, whereas <code>_PAGE_PROTNONE | _PAGE_SPECIAL</code> causes <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/memory.c#L5546"><code>do_numa_page()</code></a> to silently restore full RWX permissions under <code>CONFIG_NUMA_BALANCING=y</code> (isolation bypass) and spin in infinite <code>#PF</code>s when disabled. Non-present slots must stay zeroed behind a <code>withheld</code> side table.</li>
+<li><strong>B2 (2 MiB / 1 GiB huge-page ban):</strong> <a href="https://elixir.bootlin.com/linux/v6.12/source/fs/proc/task_mmu.c#L1761"><code>pagemap_pmd_range()</code></a> walks <code>struct page</code> entries blindly while ignoring both <code>VM_PFNMAP</code> and <code>pmd_special()</code>, and <code>THP=n</code> crashes <code>zap_pmd_range()</code> on leaf PMDs.</li>
+<li><strong>B3 (Sleepable, unexported table allocation outside grant):</strong> Lower-table allocators are unexported; module-accessible <code>apply_to_page_range()</code> allocates via sleepable <code>GFP_PGTABLE_USER</code> and host <code>ptl</code> allocations outside the grant quota, breaking <code>CursorMut</code> and retaining empty tables until exit.</li>
+<li><strong>B4 (Four open external <code>ptl</code> readers):</strong> <code>/proc/&lt;pid&gt;/smaps</code> (<code>smaps_rollup</code>), <code>numa_maps</code>, <code>pagemap</code>, and <code>move_pages(..., nodes = NULL)</code> still acquire unexported internal PTE locks (<code>ptl</code>), creating KCSAN races against unsynchronized direct edits.</li>
+<li><strong>B5 (<code>page_table_check=on</code> panic and <code>vm_ops</code> ordering):</strong> With <code>page_table_check=on</code>, <code>exit_mmap()</code> audits <code>_PAGE_SPECIAL</code> user PTEs and hits <a href="https://elixir.bootlin.com/linux/v6.12/source/mm/page_table_check.c#L87"><code>BUG_ON</code></a> on uncounted direct writes; <code>vm_ops-&gt;close()</code> also executes after <code>free_pgtables()</code>, still requiring explicit <code>mmget()</code>, leaf clearing, and <code>mm-&gt;owner</code> cleanup on early <code>VmSpace</code> teardown.</li>
+</ul>
+<h2 id="alternatives-and-tradeoffs"><a class="header" href="#alternatives-and-tradeoffs">Alternatives and tradeoffs</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Dimension</th><th style="text-align: left">Candidate 2A (empty VMA + grant tables)</th><th style="text-align: left">Candidate 2B (static <code>VM_PFNMAP</code> + Linux tables)</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Non-sleeping <code>CursorMut</code></strong></td><td style="text-align: left">Yes (lower tables stay in grant, zero host locks; <strong>A2</strong>)</td><td style="text-align: left">No (table growth sleeps in <code>GFP_PGTABLE_USER</code>; <strong>B3</strong>)</td></tr>
+<tr><td style="text-align: left"><strong>Table quota and teardown</strong></td><td style="text-align: left">Grant-bounded and reusable; explicit 5-step teardown and per-level NMI pools or barriers (<strong>A3</strong>)</td><td style="text-align: left">Outside grant quota; empty tables retained until exit (<strong>B3</strong>); automatic <code>exit_mmap()</code> and Linux PV RCU reclamation</td></tr>
+<tr><td style="text-align: left"><strong>Native <code>PROT_NONE</code> in PTEs</strong></td><td style="text-align: left">Supported with L1TF inversion (or via <code>withheld</code>; <strong>A2</strong>)</td><td style="text-align: left">Blocked (<code>do_numa_page()</code> silent RWX restore / infinite <code>#PF</code> / swap parse; <strong>B1</strong>)</td></tr>
+<tr><td style="text-align: left"><strong>Future 2 MiB / 1 GiB leaves</strong></td><td style="text-align: left">Viable when <code>THP=y</code> and kernel supports huge-page <code>_PAGE_SPECIAL</code> (<strong>C1</strong>)</td><td style="text-align: left">Blocked (<code>pagemap_pmd_range()</code> ignores <code>pmd_special()</code>, <code>THP=n</code> crashes; <strong>B2</strong>)</td></tr>
+<tr><td style="text-align: left"><strong>External host paths &amp; locks</strong></td><td style="text-align: left">Multi-NUMA <code>migrate_to_node()</code> bug + attach <code>uprobes</code>/<code>shstk</code> cleanup (<strong>A1</strong>); zero hot-path locks</td><td style="text-align: left"><code>smaps</code>/<code>numa_maps</code>/<code>pagemap</code>/<code>move_pages(NULL)</code> take <code>ptl</code> (<strong>B4</strong>); <code>page_table_check=on</code> panics (<strong>B5</strong>)</td></tr>
+<tr><td style="text-align: left"><strong>Common invariants &amp; OOM</strong></td><td style="text-align: left">Requires <strong>C1–C3</strong>; <code>oom_badness() == 0</code> requires dedicated <code>memcg</code> (<code>memory.oom.group = 1</code>, <strong>A2</strong>)</td><td style="text-align: left">Requires <strong>C1–C3</strong>; <code>oom_badness()</code> counts only <code>pgtables_bytes</code>, still relies on <code>memcg</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Across all Layer 3 design options:</p>
+<ul>
+<li><strong>Approach 1 (host-managed baseline):</strong> Requires no new Linux MM assumptions, at the cost of sleepable VMA crossings, range locks, and <code>withheld</code> side tables.</li>
+<li><strong>Lightweight host hooks (intermediate):</strong> Exported Linux PTE/table helpers avoid zero-VMA interactions, at the cost of maintaining custom MM patches across LTS upgrades.</li>
+<li><strong>Approach 2, Candidate 2B:</strong> Automates exit teardown via a static VMA, but remains blocked on non-sleeping table growth, <code>PROT_NONE</code>, huge pages, and external <code>ptl</code> readers (<strong>B1–B5</strong>).</li>
+<li><strong>Approach 2, Candidate 2A (strongest direct-update option):</strong> Meets <code>CursorMut</code>’s non-sleeping contract, bounds page-table memory inside the grant, supports native <code>PROT_NONE</code>, avoids <strong>B1–B5</strong>, and isolates requirements to <strong>C1–C3</strong> and <strong>A1–A3</strong>.</li>
+</ul>
+<h2 id="validation-and-limitations"><a class="header" href="#validation-and-limitations">Validation and limitations</a></h2>
+<p>Dual-config LLVM 14 static bitcode queries and Linux 6.12 (<code>x86_64</code>, 4-level paging, 4 KiB leaves) source audits established the <code>84</code>-function <code>mm-&gt;pgd</code> taxonomy (<code>35</code> VMA-gated vs. <code>3</code> VMA-bypassing), the <code>449</code> VMA readers once any VMA exists, all <code>12</code> Layer 2 PFN scanner classes, and <strong>C1–C3</strong>, <strong>A1–A3</strong>, and <strong>B1–B5</strong>. Five critical issues surfaced solely from static analysis: <code>migrate_to_node()</code>’s empty-tree <code>NULL</code> dereference (<strong>A1</strong>), cross-level page-table reuse loops in NMI <code>perf_get_pgtable_size()</code> (<strong>A3</strong>), <code>THP=n</code> fallbacks for <code>pmd_special()</code>/<code>pud_special()</code> (<strong>C1</strong>), the prototype grant allocator’s speculative <code>folio_try_get()</code> <code>memcg</code> leak (<strong>C3</strong>), and Candidate 2B’s <code>do_numa_page()</code> / <code>pagemap_pmd_range()</code> conflicts (<strong>B1–B2</strong>).</p>
+<p>Key limitations remain outside static scope: unresolved indirect calls and boot-time code patching (<code>ALTERNATIVE</code>/<code>static_call</code>), runtime concurrency races across active/NMI/paravirtualized CPUs, drift across Linux 6.1 and 6.6 LTS releases, and comparative end-to-end benchmarks measuring whether Candidate 2A outweighs Approach 1’s crossings in practice.</p>
+<h2 id="open-questions"><a class="header" href="#open-questions">Open questions</a></h2>
+<ol>
+<li><strong>Multi-NUMA <code>migrate_to_node()</code> (A1):</strong> Carry a 1-line <code>if (!vma)</code> guard in the kernel patchset (and upstream it), or require single-NUMA / no-migration deployment on unpatched hosts?</li>
+<li><strong>Per-page lower-table reuse in Candidate 2A (A3):</strong> Keep strictly per-level segregated pools (<code>P4D</code>/<code>PUD</code>/<code>PMD</code>/<code>PTE</code>), retain empty tables until <code>VmSpace</code> teardown, or invoke RCU/IPI barriers per unlinked table?</li>
+<li><strong>Prototype grant <code>memcg</code> leak (C3):</strong> Fix <code>prototype/linux/endovisor/sandbox.c</code> with <code>__GFP_COMP</code> (<code>folio_alloc</code>) or call <code>split_page()</code> after <code>alloc_pages()</code>?</li>
+<li><strong>Future huge pages and 5-level paging (C1):</strong> Stay 4 KiB-only across LTS releases, or enable 2 MiB / 1 GiB leaves conditionally where <code>THP=y</code> and huge <code>_PAGE_SPECIAL</code> support hold?</li>
+</ol>
+<h2 id="decision-and-follow-up"><a class="header" href="#decision-and-follow-up">Decision and follow-up</a></h2>
+<p>Pending review. Accepted Design chapters and <code>prototype/</code> remain unchanged until the open architectural questions and the two concrete defects (<strong>A1</strong> <code>migrate_to_node()</code> and <strong>C3</strong> <code>sandbox.c</code> grant allocation) are resolved, and any runtime verification or performance evaluation justifies replacing Approach 1.</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../design-proposals/2026-11-09-fpu-state-management.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../design-proposals/2026-11-09-fpu-state-management.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-c2a407aa.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../assets/mermaid-eefea253.min.js"></script>
+        <script src="../assets/mermaid-init-9b03b796.js"></script>
+
+
+
+    </div>
+    </body>
+</html>
