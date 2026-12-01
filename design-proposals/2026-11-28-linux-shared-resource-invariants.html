@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b82100e8.js";
+            window.path_to_searchindex_js = "../searchindex-111e74ac.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-6a98720e.js"></script>
+        <script src="../toc-49fe92eb.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -180,7 +180,7 @@
 <li>Status: Draft</li>
 <li>Author(s): Plucky923</li>
 <li>Discussion: First-principles invariant analysis framework and Linux 6.12 (<code>x86_64</code>) static findings across shared memory layers.</li>
-<li>Affected chapters: <a href="../accepted-design/carrier-hooks.html">Carrier hooks and patch overview</a>, <a href="../accepted-design/carriers.html">Carriers</a>, <a href="../accepted-design/two-stacks.html">Two stacks</a>, <a href="../accepted-design/into-user-mode-and-back.html">Into user mode and back</a>, <a href="../accepted-design/stopping-a-kernelet.html">Stopping a kernelet</a>, <a href="../accepted-design/tenant-memory-on-linux-page-tables.html">Tenant memory on Linux’s page tables</a>, and <a href="../accepted-design/what-vostd-adds-on-top.html">What vOSTD adds on top</a> (related proposals: <em>2026-11-13 Direct page-table updates in vOSTD</em> and <em>2026-11-16 Principles of API virtualization</em>).</li>
+<li>Affected chapters: <a href="../accepted-design/carrier-hooks.html">Carrier hooks and patch overview</a>, <a href="../accepted-design/carriers.html">Carriers</a>, <a href="../accepted-design/two-stacks.html">Two stacks</a>, <a href="../accepted-design/into-user-mode-and-back.html">Into user mode and back</a>, <a href="../accepted-design/stopping-a-kernelet.html">Stopping a kernelet</a>, <a href="../accepted-design/tenant-memory-on-linux-page-tables.html">Tenant memory on Linux’s page tables</a>, and <a href="../accepted-design/what-vostd-adds-on-top.html">What vOSTD adds on top</a> (related proposals: <a href="2026-11-13-direct-page-table-updates-in-vostd.html">2026-11-13 Direct page-table updates in vOSTD</a> and <em>2026-11-16 Principles of API virtualization</em>).</li>
 <li>Implementation or experiments: Static entry discovery and Linux 6.12 (<code>x86_64</code>) source audits are complete for Layer 3 low-half page tables (4-level paging, 4 KiB leaves) and Layer 2 physical frames; runtime verification, cross-LTS checks, and comparative benchmarks have not been performed.</li>
 </ul>
 <h2 id="summary"><a class="header" href="#summary">Summary</a></h2>
@@ -375,7 +375,7 @@ pgd_t pgd = READ_ONCE(*pgdp);
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="../design-proposals/2026-11-09-fpu-state-management.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="../design-proposals/2026-11-13-direct-page-table-updates-in-vostd.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
@@ -386,7 +386,7 @@ pgd_t pgd = READ_ONCE(*pgdp);
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="../design-proposals/2026-11-09-fpu-state-management.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="../design-proposals/2026-11-13-direct-page-table-updates-in-vostd.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
